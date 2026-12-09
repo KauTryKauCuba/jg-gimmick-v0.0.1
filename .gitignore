@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+backend/bin/
+.DS_Store
+backend/uploads/
+.run/

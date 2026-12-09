@@ -1,0 +1,508 @@
+<script setup>
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { useRealtime } from '../lib/realtime'
+import { useFullscreen } from '../lib/fullscreen'
+import { useScanProgress } from '../lib/scanProgress'
+import FullscreenButton from '../components/FullscreenButton.vue'
+import ScanHud from '../components/scanner/ScanHud.vue'
+import CircuitBackdrop from '../components/scanner/CircuitBackdrop.vue'
+
+const fullscreen = useFullscreen({ portrait: true })
+
+// How long the hand must stay on the screen.
+const HOLD_MS = 3000
+// Minimum time the "scan complete" state stays visible.
+const SUCCESS_MS = 1200
+// Design size of the stage (Sunmi Flex in portrait). It is scaled to fit any screen.
+const STAGE_W = 1080
+const STAGE_H = 1920
+
+const { connected, presence, playing, send } = useRealtime('scanner', {
+  onMessage(msg) {
+    if (msg.type === 'error') showError(msg.message)
+    if (msg.type === 'reset') resetScreen()
+  },
+})
+
+// idle | hint | scanning | success | showing | error
+const phase = ref('idle')
+const message = ref('')
+const shownItem = ref(null)
+
+const pointers = new Set()
+let successAt = 0
+let phaseTimer = 0
+let showTimer = 0
+
+// ---- stage scaling ----
+const scale = ref(1)
+function fit() {
+  scale.value = Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H)
+}
+onMounted(() => {
+  fit()
+  window.addEventListener('resize', fit)
+})
+onBeforeUnmount(() => window.removeEventListener('resize', fit))
+
+// ---- scan progress (drives the animation via the --p CSS variable) ----
+const stageEl = ref(null)
+const scan = useScanProgress(stageEl)
+const { percent, litTips } = scan
+
+// ---- clock (footer) ----
+const clock = ref('')
+const tickClock = () => (clock.value = new Date().toLocaleTimeString([], { hour12: false }))
+tickClock()
+const clockTimer = setInterval(tickClock, 1000)
+
+// ---- text ----
+const displayOnline = computed(() => presence.value.some((c) => c.role === 'display'))
+
+const statusText = computed(() => {
+  if (!connected.value) return 'Connecting…'
+  return displayOnline.value ? 'Ready' : 'Screen offline'
+})
+
+const title = computed(() => {
+  switch (phase.value) {
+    case 'scanning': return 'Authorizing'
+    case 'success': return 'Go for launch'
+    case 'error': return 'Try again'
+    case 'showing': return "We're live!"
+    default: return 'Ready to launch'
+  }
+})
+
+const stateLabel = computed(() => {
+  switch (phase.value) {
+    case 'scanning': return 'Verifying launch authority'
+    case 'success': return 'Launch authorized'
+    case 'hint': return 'Signal lost'
+    case 'error': return 'Scan error'
+    default: return 'Awaiting authorization'
+  }
+})
+
+const subtitle = computed(() => {
+  switch (phase.value) {
+    case 'scanning': return 'Keep your hand still'
+    case 'success': return 'Launching JobGiga & HRGiga'
+    case 'hint':
+    case 'error': return message.value
+    default: return 'Place your palm to launch JobGiga & HRGiga'
+  }
+})
+
+const percentText = computed(() => String(percent.value).padStart(3, '0'))
+
+// ---- state machine (unchanged behaviour) ----
+function setPhase(p, ms) {
+  clearTimeout(phaseTimer)
+  phase.value = p
+  if (ms) {
+    phaseTimer = setTimeout(() => {
+      phase.value = 'idle'
+      message.value = ''
+    }, ms)
+  }
+}
+
+function showError(text) {
+  clearTimeout(showTimer)
+  scan.retract()
+  message.value = text
+  setPhase('error', 3000)
+}
+
+// Admin pressed "Reset screens": back to the ready state.
+function resetScreen() {
+  clearTimeout(phaseTimer)
+  clearTimeout(showTimer)
+  pointers.clear()
+  scan.stop()
+  scan.set(0)
+  message.value = ''
+  phase.value = 'idle'
+}
+
+function onDown(e) {
+  pointers.add(e.pointerId)
+  if (phase.value === 'idle' || phase.value === 'hint') startScan()
+}
+
+function onUp(e) {
+  pointers.delete(e.pointerId)
+  if (pointers.size === 0 && phase.value === 'scanning') cancelScan()
+}
+
+// The display mirrors the scan live: it gets start/cancel and runs the same
+// animation itself, so nothing is streamed while the hand is down.
+function startScan() {
+  setPhase('scanning')
+  send({ type: 'scan_start', hold: HOLD_MS })
+  scan.run(HOLD_MS, complete)
+}
+
+function cancelScan() {
+  scan.retract()
+  send({ type: 'scan_cancel' })
+  message.value = 'Keep your hand on the scanner'
+  setPhase('hint', 2000)
+}
+
+function complete() {
+  successAt = performance.now()
+  setPhase('success')
+  navigator.vibrate?.(80)
+  if (!send({ type: 'scan' })) return showError('Not connected to server')
+  // If the server never answers, don't get stuck on "Scan complete".
+  phaseTimer = setTimeout(() => {
+    if (phase.value === 'success') showError('No response from server')
+  }, 6000)
+}
+
+// The server tells every screen what is playing.
+watch(playing, (p) => {
+  clearTimeout(showTimer)
+  if (p?.item) {
+    const wait = phase.value === 'success' ? Math.max(0, SUCCESS_MS - (performance.now() - successAt)) : 0
+    showTimer = setTimeout(() => {
+      shownItem.value = p.item
+      scan.stop()
+      scan.set(0)
+      setPhase('showing')
+    }, wait)
+  } else if (phase.value === 'showing') {
+    setPhase('idle')
+  }
+})
+
+onBeforeUnmount(() => {
+  scan.stop()
+  clearTimeout(phaseTimer)
+  clearTimeout(showTimer)
+  clearInterval(clockTimer)
+})
+</script>
+
+<template>
+  <div
+    class="scanner"
+    :class="phase"
+    @contextmenu.prevent
+    @pointerdown="onDown"
+    @pointerup="onUp"
+    @pointercancel="onUp"
+  >
+    <div ref="stageEl" class="stage" :style="{ transform: `translate(-50%, -50%) scale(${scale})` }">
+      <CircuitBackdrop :active="phase === 'scanning'" />
+
+      <header>
+        <div class="brand"><span class="mark"></span>JobGiga × HRGiga</div>
+        <div class="status">
+          <span class="dot" :class="{ on: connected && displayOnline, warn: connected && !displayOnline }"></span>
+          {{ statusText }}
+          <FullscreenButton
+            v-if="fullscreen.supported"
+            :active="fullscreen.isFullscreen.value"
+            @click="fullscreen.toggle"
+          />
+        </div>
+      </header>
+
+      <div class="heading">
+        <div class="eyebrow"><i></i>JobGiga × HRGiga Launch<i></i></div>
+        <Transition name="title" mode="out-in">
+          <h1 :key="title" class="title">{{ title }}</h1>
+        </Transition>
+      </div>
+
+      <Transition name="swap" mode="out-in">
+        <div v-if="phase !== 'showing'" key="scan" class="scan-area">
+          <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
+
+          <div class="readout">
+            <div class="state-label">{{ stateLabel }}</div>
+            <div class="percent">{{ percentText }}<small>%</small></div>
+            <div class="segments">
+              <i v-for="n in 36" :key="n" :style="{ '--i': n - 1 }"></i>
+            </div>
+            <p class="message">{{ subtitle }}</p>
+          </div>
+        </div>
+
+        <div v-else key="item" class="item">
+          <div class="item-frame">
+            <span class="corner tl"></span><span class="corner tr"></span>
+            <span class="corner bl"></span><span class="corner br"></span>
+            <img :src="shownItem.imageUrl" :alt="shownItem.name" />
+          </div>
+          <h2>{{ shownItem.name }}</h2>
+          <div class="playing">
+            <span class="eq"><i></i><i></i><i></i><i></i></span>
+            Now live on the big screen
+          </div>
+        </div>
+      </Transition>
+
+      <footer>
+        <span><i class="live"></i>Secure link</span>
+        <span class="rule"></span>
+        <span class="clock">{{ clock }}</span>
+      </footer>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.scanner {
+  --teal: #07bcca;
+  --teal-dark: #008990;
+  --mint: #4ff5c8;
+  --pale: #e6f9fa;
+  --gold: #ffe9a6;
+  --coral: #ff7a8a;
+  --mono: 'Roboto Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --sans: Inter, Roboto, 'Segoe UI', system-ui, sans-serif;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 52%, rgba(0, 137, 144, 0.35), transparent 70%),
+    radial-gradient(ellipse at 50% 50%, #04262a 0%, #021619 55%, #010b0d 100%);
+  color: var(--pale);
+  font-family: var(--sans);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+}
+/* Faint full-screen grid (also fills any space around the stage). */
+.scanner::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(7, 188, 202, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(7, 188, 202, 0.05) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center;
+}
+
+.stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1080px;
+  height: 1920px;
+  transform-origin: center;
+}
+
+/* ---- header ---- */
+header {
+  position: absolute;
+  left: 64px;
+  right: 64px;
+  top: 60px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  z-index: 2;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font: 600 28px/1 var(--mono);
+  letter-spacing: 0.32em;
+  color: var(--pale);
+}
+.mark {
+  width: 22px;
+  height: 22px;
+  border: 3px solid var(--teal);
+  transform: rotate(45deg);
+  box-shadow: 0 0 12px rgba(7, 188, 202, 0.7);
+}
+.status {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font: 500 24px/1 var(--mono);
+  letter-spacing: 0.08em;
+  color: rgba(230, 249, 250, 0.85);
+}
+.status :deep(.fs-btn) {
+  margin-left: 10px;
+  min-height: 60px;
+  padding: 0 24px;
+  gap: 10px;
+  font: 500 22px/1 var(--mono);
+  border-color: rgba(7, 188, 202, 0.45);
+  background: rgba(7, 188, 202, 0.08);
+}
+.status :deep(.fs-btn svg) { width: 24px; height: 24px; }
+.dot { width: 14px; height: 14px; border-radius: 50%; background: #5b6b75; }
+.dot.on { background: var(--mint); box-shadow: 0 0 12px var(--mint); animation: pulse-dot 2s ease-in-out infinite; }
+.dot.warn { background: var(--gold); box-shadow: 0 0 10px var(--gold); }
+
+/* ---- heading ---- */
+.heading {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 250px;
+  text-align: center;
+  z-index: 2;
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 22px;
+  font: 600 24px/1 var(--mono);
+  letter-spacing: 0.5em;
+  text-transform: uppercase;
+  color: var(--gold);
+  opacity: 0.9;
+}
+.eyebrow i { width: 56px; height: 2px; background: linear-gradient(90deg, transparent, var(--gold)); }
+.eyebrow i:last-child { transform: scaleX(-1); }
+.title {
+  margin: 28px 0 0;
+  font: 600 78px/1.1 var(--sans);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #eafdfd;
+  text-shadow: 0 0 28px rgba(7, 188, 202, 0.75), 0 0 2px rgba(255, 255, 255, 0.6);
+}
+.success .title { color: #eafff8; text-shadow: 0 0 30px rgba(79, 245, 200, 0.9); }
+.error .title, .hint .title { text-shadow: 0 0 28px rgba(255, 122, 138, 0.75); }
+
+/* ---- scanner ---- */
+.scan-area { position: absolute; inset: 0; }
+.hud { position: absolute; left: 100px; top: 560px; }
+
+.readout {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 1478px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+}
+.state-label {
+  font: 600 24px/1 var(--mono);
+  letter-spacing: 0.4em;
+  text-transform: uppercase;
+  color: var(--teal);
+}
+.success .state-label { color: var(--mint); }
+.error .state-label, .hint .state-label { color: var(--coral); }
+.percent {
+  font: 600 92px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: #eafdfd;
+  text-shadow: 0 0 24px rgba(7, 188, 202, 0.7);
+}
+.percent small { font-size: 46px; margin-left: 6px; color: var(--teal); }
+.segments { display: flex; gap: 6px; width: 680px; }
+.segments i {
+  flex: 1;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--mint);
+  box-shadow: 0 0 8px rgba(79, 245, 200, 0.7);
+  opacity: clamp(0.12, calc(var(--p, 0) * 36 - var(--i)), 1);
+}
+.message {
+  margin: 8px 0 0;
+  min-height: 1.3em;
+  font: 400 34px/1.3 var(--sans);
+  color: rgba(230, 249, 250, 0.8);
+  text-align: center;
+}
+
+/* ---- item (after a scan) ---- */
+.item {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 540px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 40px;
+}
+.item-frame {
+  position: relative;
+  width: 880px;
+  height: 880px;
+  display: grid;
+  place-items: center;
+  padding: 44px;
+  background: radial-gradient(circle, rgba(0, 137, 144, 0.25), transparent 70%);
+}
+.item-frame img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 18px;
+  box-shadow: 0 0 0 2px rgba(7, 188, 202, 0.5), 0 0 60px rgba(7, 188, 202, 0.35);
+  animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.corner { position: absolute; width: 90px; height: 90px; border: 6px solid var(--teal); filter: drop-shadow(0 0 8px rgba(7, 188, 202, 0.8)); }
+.tl { left: 0; top: 0; border-right: 0; border-bottom: 0; border-top-left-radius: 20px; }
+.tr { right: 0; top: 0; border-left: 0; border-bottom: 0; border-top-right-radius: 20px; }
+.bl { left: 0; bottom: 0; border-right: 0; border-top: 0; border-bottom-left-radius: 20px; }
+.br { right: 0; bottom: 0; border-left: 0; border-top: 0; border-bottom-right-radius: 20px; }
+.item h2 { margin: 0; font: 600 64px/1.15 var(--sans); text-align: center; padding: 0 60px; }
+.playing {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font: 600 26px/1 var(--mono);
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  color: var(--mint);
+}
+.eq { display: flex; align-items: flex-end; gap: 5px; height: 30px; }
+.eq i { width: 6px; height: 100%; background: var(--mint); transform-origin: bottom; animation: eq 0.9s ease-in-out infinite; }
+.eq i:nth-child(2) { animation-delay: -0.3s; }
+.eq i:nth-child(3) { animation-delay: -0.6s; }
+.eq i:nth-child(4) { animation-delay: -0.15s; }
+
+/* ---- footer ---- */
+footer {
+  position: absolute;
+  left: 64px;
+  right: 64px;
+  bottom: 56px;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  font: 500 20px/1 var(--mono);
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  color: rgba(7, 188, 202, 0.75);
+}
+footer span:first-child { display: flex; align-items: center; gap: 12px; }
+.live { width: 10px; height: 10px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px var(--mint); animation: pulse-dot 2s ease-in-out infinite; }
+.rule { flex: 1; height: 2px; background: linear-gradient(90deg, rgba(7, 188, 202, 0.5), rgba(7, 188, 202, 0.05) 50%, rgba(7, 188, 202, 0.5)); }
+.clock { font-variant-numeric: tabular-nums; letter-spacing: 0.15em; }
+
+/* ---- transitions ---- */
+.swap-enter-active, .swap-leave-active { transition: opacity 0.45s ease, transform 0.45s ease; }
+.swap-enter-from { opacity: 0; transform: scale(0.96); }
+.swap-leave-to { opacity: 0; transform: scale(1.03); }
+.title-enter-active, .title-leave-active { transition: opacity 0.2s ease, transform 0.2s ease; }
+.title-enter-from { opacity: 0; transform: translateY(10px); }
+.title-leave-to { opacity: 0; transform: translateY(-10px); }
+
+@keyframes pulse-dot { 50% { opacity: 0.45; } }
+@keyframes rise { from { transform: translateY(40px) scale(0.96); opacity: 0; } }
+@keyframes eq { 0%, 100% { transform: scaleY(0.3); } 50% { transform: scaleY(1); } }
+</style>

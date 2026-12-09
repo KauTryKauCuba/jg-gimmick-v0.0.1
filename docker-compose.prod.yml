@@ -1,0 +1,46 @@
+# Production stack. On the VPS:
+#   cp .env.example .env   # then set a strong POSTGRES_PASSWORD
+#   docker compose -f docker-compose.prod.yml up -d --build
+name: gimmick-prod
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gimmick}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-gimmick}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # No ports published: only reachable from inside the Docker network.
+
+  api:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      PORT: "4801"
+      UPLOAD_DIR: /data/uploads
+      DATABASE_URL: postgres://${POSTGRES_USER:-gimmick}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-gimmick}?sslmode=disable
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-4800}:80"
+    depends_on:
+      - api
+
+volumes:
+  db-data:
+  uploads:
