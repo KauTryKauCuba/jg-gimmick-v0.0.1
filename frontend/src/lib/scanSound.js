@@ -1,9 +1,14 @@
 // Scanner sound effects, made with the Web Audio API (no audio files to load).
+// Style: a futuristic computer loading data, with echo and a big reverb.
 //
-//   start(holdMs)  palm on the circle: "lock-on" blip, then a charging hum that
-//                  brightens and rises over the hold, with soft ticks
-//   success()      scan complete: rising three-note chime + soft whoosh
-//   cancel()       hand lifted too early: short falling two-tone
+//   start(holdMs)  palm on the circle: a quick "handshake" chirp, then data
+//                  loading over the hold: fast random data bleeps that speed up
+//                  and climb, a processing burble underneath and a soft
+//                  progress tone rising with the percent
+//   success()      scan complete: the last data rushes in, then a crisp
+//                  two-tone "access granted" over a soft chord
+//   cancel()       hand lifted too early: the data stutters and falls away,
+//                  then a low two-tone error
 //   stop()         silence (reset)
 //
 // Browsers only allow sound after the page has been tapped once, and a touch
@@ -12,10 +17,25 @@
 // every tap. If Android pauses the audio later (screen dims or sleeps), the
 // next sound wakes it up again: no new tap is needed once the page was tapped.
 
+const A3 = 220
+const A5 = 880
+const PENTATONIC = [0, 3, 5, 7, 10] // A minor pentatonic: random notes always sound right
+const note = (base, semitones) => base * 2 ** (semitones / 12)
+const pick = (list) => list[Math.floor(Math.random() * list.length)]
+const lerp = (a, b, p) => a + (b - a) * p
+
 export function createScanSound(makeContext) {
   let ctx = null
-  let out = null
-  let scan = null // the running scan sound: { bus, nodes }
+  let out = null // dry mix → limiter → speakers
+  let fx = null // send into the shared echo + reverb
+  let noiseBuf = null
+  let scan = null // the running scan sound: { dry, wet, nodes }
+
+  const level = (v) => {
+    const g = ctx.createGain()
+    g.gain.value = v
+    return g
+  }
 
   function setup() {
     if (ctx) return ctx
@@ -27,9 +47,39 @@ export function createScanSound(makeContext) {
     limiter.knee.value = 4
     limiter.ratio.value = 10
     out = ctx.createGain()
-    out.gain.value = 2.2 // loud enough for a busy event hall
+    out.gain.value = 1.7 // loud enough for a busy event hall
     out.connect(limiter).connect(ctx.destination)
+
+    // Shared space: an echo whose repeats get darker, feeding a big reverb.
+    fx = ctx.createGain()
+    const echo = ctx.createDelay(1)
+    echo.delayTime.value = 0.18
+    const damp = ctx.createBiquadFilter()
+    damp.type = 'lowpass'
+    damp.frequency.value = 2800
+    fx.connect(echo).connect(damp).connect(level(0.4)).connect(echo)
+    const reverb = ctx.createConvolver()
+    reverb.buffer = hallImpulse(1.8)
+    fx.connect(reverb)
+    damp.connect(reverb)
+    damp.connect(level(0.5)).connect(out)
+    reverb.connect(level(0.5)).connect(out)
+
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate)
+    const d = noiseBuf.getChannelData(0)
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1
     return ctx
+  }
+
+  // Stereo noise fading out: the "room" of the reverb.
+  function hallImpulse(sec) {
+    const len = Math.floor(ctx.sampleRate * sec)
+    const buf = ctx.createBuffer(2, len, ctx.sampleRate)
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch)
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 3
+    }
+    return buf
   }
 
   const ready = () => ctx?.state === 'running'
@@ -53,42 +103,124 @@ export function createScanSound(makeContext) {
     }).catch(() => {})
   }
 
-  // A single enveloped tone, optionally gliding to `to` Hz.
-  function tone(t, { freq, to, type = 'sine', dur, vol, attack = 0.006, dest = out }) {
-    const osc = ctx.createOscillator()
-    osc.type = type
-    osc.frequency.setValueAtTime(freq, t)
-    if (to) osc.frequency.exponentialRampToValueAtTime(to, t + dur)
-    const g = ctx.createGain()
-    g.gain.setValueAtTime(0.0001, t)
-    g.gain.exponentialRampToValueAtTime(vol, t + attack)
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
-    osc.connect(g).connect(dest)
-    osc.start(t)
-    osc.stop(t + dur + 0.02)
-    return osc
+  // One synth voice: detuned oscillators → resonant lowpass → volume envelope.
+  //  - without `release` it's a pluck: quick attack, then dies away over `dur`
+  //  - with `release` it holds (sliding to `volTo`) and fades over the last `release` s
+  // The filter starts at `cutoff`, moves to `cutoffTo` by `cutoffTime`, then
+  // (optionally) to `cutoffEnd` by the end of the note.
+  function synth(t, o) {
+    const {
+      freq, to, glide = o.dur, type = 'sawtooth', detune = [0], dur, vol, volTo = vol,
+      attack = 0.005, release, cutoff = 12000, cutoffTo, cutoffTime = dur, cutoffEnd,
+      q = 0.7, send = 0, dest = out, wet = fx, nodes,
+    } = o
+    const filter = ctx.createBiquadFilter()
+    filter.type = 'lowpass'
+    filter.Q.value = q
+    filter.frequency.setValueAtTime(cutoff, t)
+    if (cutoffTo) filter.frequency.exponentialRampToValueAtTime(cutoffTo, t + cutoffTime)
+    if (cutoffEnd) filter.frequency.exponentialRampToValueAtTime(cutoffEnd, t + dur)
+    const amp = ctx.createGain()
+    amp.gain.setValueAtTime(0.0001, t)
+    amp.gain.exponentialRampToValueAtTime(vol, t + attack)
+    if (release) amp.gain.linearRampToValueAtTime(volTo, t + dur - release)
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+    filter.connect(amp).connect(dest)
+    if (send) amp.connect(level(send)).connect(wet)
+    for (const cents of detune) {
+      const osc = ctx.createOscillator()
+      osc.type = type
+      osc.detune.value = cents
+      osc.frequency.setValueAtTime(freq, t)
+      if (to) osc.frequency.exponentialRampToValueAtTime(to, t + glide)
+      osc.connect(filter)
+      osc.start(t)
+      osc.stop(t + dur + 0.05)
+      nodes?.push(osc)
+    }
   }
 
-  // Band-passed noise sweeping upwards: an airy "whoosh".
-  function whoosh(t, { dur, vol, from, to }) {
-    const len = Math.ceil(ctx.sampleRate * dur)
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate)
-    const data = buf.getChannelData(0)
-    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1
+  // A short digital bleep.
+  const blip = (t, freq, o = {}) =>
+    synth(t, { type: 'square', freq, dur: 0.035, vol: 0.05, attack: 0.002, cutoff: 5000, ...o })
+
+  // Data stream: ONE oscillator that jumps to a new random note for every
+  // bleep and is switched on and off in between, like a computer reading data.
+  // Everything is a function of progress p (0 → 1), so it can speed up and climb.
+  function dataStream(t, { dur, gap, pitch, vol, dest, wet, send, nodes }) {
+    const osc = ctx.createOscillator()
+    osc.type = 'square'
+    const lp = ctx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.value = 5500
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0, t)
+    osc.connect(lp).connect(g).connect(dest)
+    g.connect(level(send)).connect(wet)
+    for (let at = 0; at < dur; ) {
+      const p = at / dur
+      const step = gap(p) * (0.6 + Math.random() * 0.8) // uneven, like real data
+      const len = Math.max(0.014, Math.min(0.04, step * 0.6))
+      const s = t + at
+      const v = vol(p)
+      osc.frequency.setValueAtTime(pitch(p), s)
+      g.gain.setValueAtTime(0, s)
+      g.gain.linearRampToValueAtTime(v, s + 0.003)
+      g.gain.setValueAtTime(v, s + len - 0.006)
+      g.gain.linearRampToValueAtTime(0, s + len)
+      at += step
+    }
+    osc.start(t)
+    osc.stop(t + dur + 0.05)
+    nodes.push(osc)
+  }
+
+  // Processing burble: a buzzy tone through a resonant filter that jumps to a
+  // new random position many times a second (the classic "computing" sound).
+  function burble(t, { dur, gap, vol, volTo, dest, nodes }) {
+    const lp = ctx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.Q.value = 12
+    const g = ctx.createGain()
+    g.gain.setValueAtTime(0.0001, t)
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.15)
+    g.gain.linearRampToValueAtTime(volTo, t + dur - 0.12)
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+    lp.connect(g).connect(dest)
+    for (let at = 0; at < dur; ) {
+      const p = at / dur
+      lp.frequency.setValueAtTime(lerp(350, 700, p) * 2 ** (Math.random() * 2.5), t + at)
+      at += gap(p)
+    }
+    for (const f of [110, 110.7]) {
+      const osc = ctx.createOscillator()
+      osc.type = 'sawtooth'
+      osc.frequency.value = f
+      osc.connect(lp)
+      osc.start(t)
+      osc.stop(t + dur + 0.05)
+      nodes.push(osc)
+    }
+  }
+
+  // Band-passed noise sweeping from `from` to `to` Hz, loudest at `peak` (0-1).
+  function noise(t, { dur, vol, from, to, q = 1.2, peak = 0.35, dest = out, nodes }) {
     const src = ctx.createBufferSource()
-    src.buffer = buf
+    src.buffer = noiseBuf
+    src.loop = true
     const bp = ctx.createBiquadFilter()
     bp.type = 'bandpass'
-    bp.Q.value = 1.2
+    bp.Q.value = q
     bp.frequency.setValueAtTime(from, t)
     bp.frequency.exponentialRampToValueAtTime(to, t + dur)
     const g = ctx.createGain()
     g.gain.setValueAtTime(0.0001, t)
-    g.gain.exponentialRampToValueAtTime(vol, t + dur * 0.35)
+    g.gain.exponentialRampToValueAtTime(vol, t + dur * peak)
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
-    src.connect(bp).connect(g).connect(out)
+    src.connect(bp).connect(g).connect(dest)
     src.start(t)
     src.stop(t + dur)
+    nodes?.push(src)
   }
 
   function start(holdMs) {
@@ -99,58 +231,48 @@ export function createScanSound(makeContext) {
     stopScan(0.03)
     const t = ctx.currentTime + 0.01
     const hold = holdMs / 1000
-    const bus = ctx.createGain()
-    bus.connect(out)
+    const dry = ctx.createGain()
+    const wet = ctx.createGain()
+    dry.connect(out)
+    wet.connect(fx)
     const nodes = []
+    const v = { dest: dry, wet, nodes }
 
-    // 1. Lock-on: two quick rising blips.
-    nodes.push(tone(t, { freq: 880, to: 1320, dur: 0.09, vol: 0.16, dest: bus }))
-    nodes.push(tone(t + 0.1, { freq: 1320, to: 1760, dur: 0.13, vol: 0.14, dest: bus }))
+    // 1. Handshake: a quick rising chirp and a blip as the palm connects.
+    synth(t, { ...v, type: 'sine', freq: 500, to: 2600, glide: 0.09, dur: 0.12, vol: 0.13, send: 0.3 })
+    blip(t + 0.11, note(A5, 12), { ...v, vol: 0.06, send: 0.4 })
+    synth(t, { ...v, type: 'triangle', freq: 170, to: 60, glide: 0.18, dur: 0.25, vol: 0.18 })
 
-    // 2. Charging hum: a filtered saw with a sub tone, rising an octave and
-    //    opening up (brighter) over the hold.
-    const hum = ctx.createGain()
-    hum.gain.setValueAtTime(0.0001, t)
-    hum.gain.exponentialRampToValueAtTime(0.09, t + 0.3)
-    hum.gain.linearRampToValueAtTime(0.13, t + hold)
-    hum.connect(bus)
-    const lp = ctx.createBiquadFilter()
-    lp.type = 'lowpass'
-    lp.Q.value = 7
-    lp.frequency.setValueAtTime(320, t)
-    lp.frequency.exponentialRampToValueAtTime(2800, t + hold)
-    lp.connect(hum)
-    for (const [type, f, vol] of [['sawtooth', 110, 0.5], ['sine', 55, 0.9]]) {
-      const osc = ctx.createOscillator()
-      osc.type = type
-      osc.frequency.setValueAtTime(f, t)
-      osc.frequency.exponentialRampToValueAtTime(f * 2, t + hold)
-      const g = ctx.createGain()
-      g.gain.value = vol
-      osc.connect(g).connect(lp)
-      osc.start(t)
-      osc.stop(t + hold + 0.3)
-      nodes.push(osc)
-    }
+    // 2. Data loading: random bleeps that get faster (≈12 → 35 a second) and
+    //    reach into the higher octave more often as the scan goes on.
+    const d0 = 0.16
+    dataStream(t + d0, { ...v, dur: hold - d0 - 0.02, send: 0.25,
+      gap: (p) => lerp(0.08, 0.028, p),
+      pitch: (p) => note(A5, pick(PENTATONIC) + (Math.random() < 0.2 + p * 0.55 ? 12 : 0)),
+      vol: (p) => lerp(0.035, 0.05, p) })
 
-    // 3. Scan ticks while the beam sweeps, rising in pitch.
-    const ticks = 12
-    for (let i = 0; i < ticks; i++) {
-      const at = t + 0.28 + (i * (hold - 0.35)) / ticks
-      nodes.push(tone(at, { freq: 1900 + i * 85, dur: 0.035, vol: 0.045, type: 'triangle', attack: 0.002, dest: bus }))
-    }
+    // 3. Processing burble underneath, getting busier and a little louder.
+    burble(t + 0.1, { ...v, dur: hold - 0.05, gap: (p) => lerp(0.07, 0.035, p), vol: 0.026, volTo: 0.045 })
 
-    scan = { bus, nodes }
+    // 4. Progress tone: a soft tone rising two octaves with the percent.
+    synth(t + 0.12, { ...v, type: 'triangle', freq: 330, to: 1320, glide: hold - 0.12,
+      dur: hold - 0.07, vol: 0.022, volTo: 0.04, attack: 0.2, release: 0.08, send: 0.15 })
+
+    // 5. A faint airy riser into the finish.
+    noise(t + 0.3, { dur: hold - 0.25, vol: 0.03, from: 800, to: 7000, q: 2, peak: 0.95, dest: dry, nodes })
+
+    scan = { dry, wet, nodes }
   }
 
   // Fade out and stop whatever the scan is still playing.
   function stopScan(fade = 0.08) {
     if (!scan) return
     const t = ctx.currentTime
-    const g = scan.bus.gain
-    g.cancelScheduledValues(t)
-    g.setValueAtTime(g.value, t)
-    g.linearRampToValueAtTime(0, t + fade)
+    for (const { gain } of [scan.dry, scan.wet]) {
+      gain.cancelScheduledValues(t)
+      gain.setValueAtTime(gain.value, t)
+      gain.linearRampToValueAtTime(0, t + fade)
+    }
     for (const n of scan.nodes) {
       try { n.stop(t + fade + 0.02) } catch { /* already stopped */ }
     }
@@ -162,14 +284,24 @@ export function createScanSound(makeContext) {
   }
 
   function playSuccess() {
-    stopScan(0.05)
+    stopScan(0.03)
     const t = ctx.currentTime + 0.02
-    // E5 → B5 → E6, each with a faint octave shimmer.
-    ;[659.25, 987.77, 1318.51].forEach((f, i) => {
-      tone(t + i * 0.09, { freq: f, dur: 0.55, vol: 0.18, type: 'triangle' })
-      tone(t + i * 0.09, { freq: f * 2, dur: 0.35, vol: 0.04 })
+    // 1. The last data rushes in: a very fast run up two octaves.
+    ;[0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24].forEach((semis, i) => {
+      blip(t + i * 0.017, note(A5, semis), { dur: 0.03, vol: 0.045, send: 0.3 })
     })
-    whoosh(t, { dur: 0.7, vol: 0.05, from: 700, to: 5000 })
+    // 2. "Access granted": two crisp tones a fifth apart, ringing into the echo.
+    const g = t + 0.22
+    for (const [at, f, dur] of [[0, A5, 0.16], [0.13, note(A5, 7), 0.7]]) {
+      synth(g + at, { type: 'sine', freq: f, dur, vol: 0.16, attack: 0.004, send: 0.45 })
+      synth(g + at, { type: 'square', freq: f, dur: dur * 0.6, vol: 0.035, cutoff: 3500, send: 0.2 })
+    }
+    // 3. A soft A major chord swelling underneath, with a gentle low thump.
+    for (const semis of [0, 4, 7, 12]) {
+      synth(g, { freq: note(A3, semis), detune: [-10, 10], dur: 1.5, vol: 0.03, attack: 0.03,
+        cutoff: 400, cutoffTo: 3000, cutoffTime: 0.15, cutoffEnd: 600, q: 2, send: 0.35 })
+    }
+    synth(g, { type: 'triangle', freq: 160, to: 50, glide: 0.3, dur: 0.45, vol: 0.2 })
   }
 
   function cancel() {
@@ -177,10 +309,15 @@ export function createScanSound(makeContext) {
   }
 
   function playCancel() {
-    stopScan(0.05)
+    stopScan(0.03)
     const t = ctx.currentTime + 0.02
-    tone(t, { freq: 520, to: 400, dur: 0.15, vol: 0.12, type: 'triangle' })
-    tone(t + 0.16, { freq: 400, to: 270, dur: 0.24, vol: 0.12, type: 'triangle' })
+    // Data interrupted: the stream stutters and falls away…
+    ;[12, 7, 10, 3, 5, 0].forEach((semis, i) => {
+      blip(t + i * 0.035, note(A5, semis), { dur: 0.025, vol: 0.045 - i * 0.005, send: 0.25 })
+    })
+    // …then a low two-tone error.
+    synth(t + 0.24, { type: 'square', freq: note(A3, 6), dur: 0.1, vol: 0.07, cutoff: 2000, send: 0.25 })
+    synth(t + 0.36, { type: 'square', freq: note(A3, 1), dur: 0.22, vol: 0.07, cutoff: 1800, send: 0.25 })
   }
 
   function stop() {
