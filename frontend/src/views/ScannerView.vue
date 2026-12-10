@@ -13,6 +13,9 @@ const fullscreen = useFullscreen({ portrait: true })
 const HOLD_MS = 3000
 // Minimum time the "scan complete" state stays visible.
 const SUCCESS_MS = 1200
+// A palm doesn't press evenly: contact can drop for a moment. Only cancel
+// after the screen has had no touch for this long.
+const GRACE_MS = 500
 // Design size of the stage (Sunmi Flex in portrait). It is scaled to fit any screen.
 const STAGE_W = 1080
 const STAGE_H = 1920
@@ -30,6 +33,11 @@ const message = ref('')
 const shownItem = ref(null)
 
 const pointers = new Set()
+// Chrome on Android "palm-rejects" big contacts: it cancels the touch and then
+// sends nothing more for it. Once that happens we treat the hand as held and
+// let the scan finish.
+let palmHeld = false
+let graceTimer = 0
 let successAt = 0
 let phaseTimer = 0
 let showTimer = 0
@@ -119,6 +127,8 @@ function showError(text) {
 function resetScreen() {
   clearTimeout(phaseTimer)
   clearTimeout(showTimer)
+  clearTimeout(graceTimer)
+  palmHeld = false
   pointers.clear()
   scan.stop()
   scan.set(0)
@@ -128,17 +138,44 @@ function resetScreen() {
 
 function onDown(e) {
   pointers.add(e.pointerId)
+  clearTimeout(graceTimer) // hand came back in time: keep scanning
   if (phase.value === 'idle' || phase.value === 'hint') startScan()
+  debugLog(e)
 }
 
 function onUp(e) {
   pointers.delete(e.pointerId)
-  if (pointers.size === 0 && phase.value === 'scanning') cancelScan()
+  debugLog(e)
+  if (pointers.size > 0 || palmHeld || phase.value !== 'scanning') return
+  clearTimeout(graceTimer)
+  graceTimer = setTimeout(() => {
+    if (pointers.size === 0 && !palmHeld && phase.value === 'scanning') cancelScan()
+  }, GRACE_MS)
+}
+
+// Palm rejection: not a lift. Keep the scan running.
+function onCancel(e) {
+  pointers.delete(e.pointerId)
+  if (phase.value === 'scanning') palmHeld = true
+  debugLog(e)
+}
+
+// ---- /scanner?debug: show what the device reports, to tune real palms ----
+const debug = new URLSearchParams(location.search).has('debug')
+const debugLines = ref([])
+function debugLog(e) {
+  if (!debug) return
+  const t = new Date().toLocaleTimeString([], { hour12: false })
+  const size = `${Math.round(e.width)}×${Math.round(e.height)}`
+  const state = `touches=${pointers.size}${palmHeld ? ' palm-held' : ''} ${phase.value}`
+  const line = `${t} ${e.type.replace('pointer', '')} #${e.pointerId} ${e.pointerType} ${size} p=${e.pressure.toFixed(2)} @${Math.round(e.clientX)},${Math.round(e.clientY)} → ${state}`
+  debugLines.value = [line, ...debugLines.value].slice(0, 14)
 }
 
 // The display mirrors the scan live: it gets start/cancel and runs the same
 // animation itself, so nothing is streamed while the hand is down.
 function startScan() {
+  palmHeld = false
   setPhase('scanning')
   send({ type: 'scan_start', hold: HOLD_MS })
   scan.run(HOLD_MS, complete)
@@ -152,6 +189,8 @@ function cancelScan() {
 }
 
 function complete() {
+  clearTimeout(graceTimer)
+  palmHeld = false
   successAt = performance.now()
   setPhase('success')
   navigator.vibrate?.(80)
@@ -180,6 +219,7 @@ watch(playing, (p) => {
 
 onBeforeUnmount(() => {
   scan.stop()
+  clearTimeout(graceTimer)
   clearTimeout(phaseTimer)
   clearTimeout(showTimer)
   clearInterval(clockTimer)
@@ -193,8 +233,12 @@ onBeforeUnmount(() => {
     @contextmenu.prevent
     @pointerdown="onDown"
     @pointerup="onUp"
-    @pointercancel="onUp"
+    @pointercancel="onCancel"
   >
+    <div v-if="debug" class="debug">
+      <div>DEBUG · phase: {{ phase }}</div>
+      <div v-for="(l, i) in debugLines" :key="i">{{ l }}</div>
+    </div>
     <div ref="stageEl" class="stage" :style="{ transform: `translate(-50%, -50%) scale(${scale})` }">
       <CircuitBackdrop :active="phase === 'scanning'" />
 
@@ -277,6 +321,20 @@ onBeforeUnmount(() => {
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   touch-action: none;
+}
+.debug {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  z-index: 50;
+  max-width: calc(100% - 16px);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fde68a;
+  font: 12px/1.45 var(--mono);
+  white-space: pre-wrap;
+  pointer-events: none;
 }
 /* Faint full-screen grid (also fills any space around the stage). */
 .scanner::before {
