@@ -59,8 +59,15 @@ onMounted(() => {
 onBeforeUnmount(() => window.removeEventListener('resize', fit))
 
 // ---- scan progress (drives the animation via the --p CSS variable) ----
-const stageEl = ref(null)
-const scan = useScanProgress(stageEl)
+// --p goes only on the parts that use it (ring progress arc, palm reveal, beam,
+// progress bar), not the whole stage: the Sunmi would otherwise restyle every
+// element on screen each frame.
+const hudEl = ref(null)
+const segmentsEl = ref(null)
+const scan = useScanProgress(() => [
+  ...(hudEl.value?.$el.querySelectorAll('.progress, .reveal, .beam-scan') ?? []),
+  segmentsEl.value,
+])
 const { percent, litTips } = scan
 
 // ---- clock (footer) ----
@@ -108,7 +115,9 @@ const subtitle = computed(() => {
   }
 })
 
-const percentText = computed(() => String(percent.value).padStart(3, '0'))
+// The number changes ~30 times a second while scanning. It lives in its own tiny
+// component so only that text re-renders, not the whole scanner screen.
+const PercentText = () => String(percent.value).padStart(3, '0')
 
 // ---- state machine (unchanged behaviour) ----
 function setPhase(p, ms) {
@@ -281,7 +290,7 @@ onBeforeUnmount(() => {
       <div>DEBUG · phase: {{ phase }}</div>
       <div v-for="(l, i) in debugLines" :key="i">{{ l }}</div>
     </div>
-    <div ref="stageEl" class="stage" :style="{ transform: `translate(-50%, -50%) scale(${scale})` }">
+    <div class="stage" :style="{ transform: `translate(-50%, -50%) scale(${scale})` }">
       <CircuitBackdrop :active="phase === 'scanning'" />
 
       <header>
@@ -319,12 +328,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-else-if="phase !== 'showing'" key="scan" class="scan-area">
-          <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
+          <ScanHud ref="hudEl" class="hud" :phase="phase" :lit-tips="litTips" />
 
           <div class="readout">
             <div class="state-label">{{ stateLabel }}</div>
-            <div class="percent">{{ percentText }}<small>%</small></div>
-            <div class="segments">
+            <div class="percent"><PercentText /><small>%</small></div>
+            <div ref="segmentsEl" class="segments">
               <i v-for="n in 36" :key="n" :style="{ '--i': n - 1 }"></i>
             </div>
             <p class="message">{{ subtitle }}</p>
@@ -608,37 +617,54 @@ header {
     0 30px 60px rgba(0, 0, 0, 0.55),
     0 0 60px rgba(7, 188, 202, 0.35);
 }
-/* moving light sheen sells the 3D tilt */
-.glare {
+/* Moving light sheen sells the 3D tilt. The sheen and the foil below are big
+   gradient layers slid with transform (GPU only); animating background-position
+   instead made the card repaint every frame. */
+.glare, .holo {
   position: absolute;
   inset: 0;
   border-radius: 18px;
+  overflow: hidden;
   pointer-events: none;
+}
+.glare { mix-blend-mode: soft-light; }
+.glare::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 250%;
+  height: 100%;
   background: linear-gradient(135deg, transparent 30%, rgba(255, 255, 255, 0.35) 48%, transparent 66%);
-  background-size: 250% 100%;
-  mix-blend-mode: soft-light;
-  animation: glare 5s ease-in-out 0.6s infinite;
+  will-change: transform;
+  animation: glare 5s ease-in-out 0.6s infinite backwards;
 }
-/* holographic foil: rainbow sheen that shifts as the card rocks */
-.holo {
+/* holographic foil: silver sheen that shifts as the card rocks, with fine foil lines on top */
+.holo { mix-blend-mode: multiply; opacity: 0.55; }
+.holo::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 300%;
+  height: 300%;
+  background: linear-gradient(125deg,
+    #9aa4b1 0%, #ffffff 15%, #c3ccd8 30%, #e9eef5 45%,
+    #a7b1bf 60%, #ffffff 75%, #c9d0dc 90%, #9aa4b1 100%);
+  will-change: transform;
+  animation: holo 5s ease-in-out 0.6s infinite backwards;
+}
+.holo::after {
+  content: '';
   position: absolute;
   inset: 0;
-  border-radius: 18px;
-  pointer-events: none;
-  background:
-    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.07) 0 2px, transparent 2px 5px),
-    linear-gradient(125deg,
-      #9aa4b1 0%, #ffffff 15%, #c3ccd8 30%, #e9eef5 45%,
-      #a7b1bf 60%, #ffffff 75%, #c9d0dc 90%, #9aa4b1 100%);
-  background-size: 100% 100%, 300% 300%;
-  mix-blend-mode: multiply;
-  opacity: 0.55;
-  animation: holo 5s ease-in-out 0.6s infinite;
+  background: repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.07) 0 2px, transparent 2px 5px);
 }
+/* Same motion as the old background-position 50% → 0% → 100% → 50% sweep. */
 @keyframes holo {
-  0%, 100% { background-position: 0 0, 50% 50%; }
-  25% { background-position: 0 0, 0% 0%; }
-  75% { background-position: 0 0, 100% 100%; }
+  0%, 100% { transform: translate(-33.333%, -33.333%); }
+  25% { transform: translate(0, 0); }
+  75% { transform: translate(-66.667%, -66.667%); }
 }
 @keyframes tilt {
   /* rocks on the bottom-left/top-right diagonal: top-left corner, then bottom-right, comes forward */
@@ -648,10 +674,11 @@ header {
 }
 
 @keyframes glare {
-  0%, 100% { background-position: 50% 0; }
-  25% { background-position: 100% 0; }
-  75% { background-position: 0% 0; }
+  0%, 100% { transform: translateX(-30%); }
+  25% { transform: translateX(-60%); }
+  75% { transform: translateX(0); }
 }
+
 .corner { position: absolute; width: 90px; height: 90px; border: 6px solid var(--teal); filter: drop-shadow(0 0 8px rgba(7, 188, 202, 0.8)); }
 .tl { left: 0; top: 0; border-right: 0; border-bottom: 0; border-top-left-radius: 20px; }
 .tr { right: 0; top: 0; border-left: 0; border-bottom: 0; border-top-right-radius: 20px; }

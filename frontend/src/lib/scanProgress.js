@@ -2,9 +2,12 @@ import { ref } from 'vue'
 import { TIPS } from './palm'
 
 // Scan progress (0–1), shared by the scanner and the display's live mirror.
-// It drives the animation through the CSS variable --p on `el` instead of
-// re-rendering, so the scan stays smooth.
+// It drives the animation through the CSS variable --p instead of re-rendering,
+// so the scan stays smooth. `el` is a ref (element or component), or a function
+// returning the elements to update: put --p only on the parts that use it, since
+// changing it makes the browser restyle everything inside that element every frame.
 export function useScanProgress(el) {
+  const targets = typeof el === 'function' ? el : () => [el.value?.$el ?? el.value]
   const percent = ref(0)
   const litTips = ref([]) // finger ids the beam has passed
   let value = 0
@@ -12,7 +15,8 @@ export function useScanProgress(el) {
 
   function set(v) {
     value = v
-    el.value?.style.setProperty('--p', v.toFixed(4))
+    const p = v.toFixed(4)
+    for (const t of targets()) t?.style?.setProperty('--p', p)
     const pc = Math.round(v * 100)
     if (pc !== percent.value) percent.value = pc
     const lit = TIPS.filter((t) => v >= t.p).map((t) => t.id)
