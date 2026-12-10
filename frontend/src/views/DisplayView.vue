@@ -21,6 +21,21 @@ const showControls = computed(() => !fullscreen.isFullscreen.value || mouseActiv
 // Live mirror of the scan on the Sunmi (shown over the standby image).
 const mirror = ref(null)
 
+// The Fullscreen button sits on the same 1920×1080 stage as the scan mirror,
+// matching its "Live from scanner" pill in size and height. While the mirror
+// is up, the button moves into the mirror's top bar, right of the pill.
+const STAGE_W = 1920
+const STAGE_H = 1080
+const stageScale = ref(1)
+const fitStage = () => (stageScale.value = Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H))
+onMounted(() => {
+  fitStage()
+  window.addEventListener('resize', fitStage)
+})
+onBeforeUnmount(() => window.removeEventListener('resize', fitStage))
+const showFs = computed(() => fullscreen.supported && showControls.value)
+const mirrorUp = computed(() => !!mirror.value?.visible)
+
 const { connected, playing, activeItem, settings, send } = useRealtime('display', {
   onMessage(msg) {
     if (msg.type === 'reset') return resetScreen()
@@ -175,7 +190,16 @@ function unmute() {
       @error="onError"
     ></video>
 
-    <ScanMirror ref="mirror" />
+    <ScanMirror ref="mirror">
+      <template #controls>
+        <FullscreenButton
+          v-if="showFs && mirrorUp"
+          class="fs"
+          :active="fullscreen.isFullscreen.value"
+          @click="fullscreen.toggle"
+        />
+      </template>
+    </ScanMirror>
 
     <div v-if="!started" class="start" @click="begin">
       <div class="start-box">
@@ -185,12 +209,13 @@ function unmute() {
       </div>
     </div>
 
-    <FullscreenButton
-      v-if="fullscreen.supported && showControls"
-      class="fs"
-      :active="fullscreen.isFullscreen.value"
-      @click="fullscreen.toggle"
-    />
+    <div
+      v-if="showFs && !mirrorUp"
+      class="fs-stage"
+      :style="{ transform: `translate(-50%, -50%) scale(${stageScale})` }"
+    >
+      <FullscreenButton class="fs" :active="fullscreen.isFullscreen.value" @click="fullscreen.toggle" />
+    </div>
 
     <button v-if="needsSound && visible" class="sound" @click.stop="unmute">🔊 Tap for sound</button>
 
@@ -207,14 +232,36 @@ function unmute() {
   cursor: none;
 }
 .display.show-cursor { cursor: default; }
-.display .fs {
+/* Fullscreen button: same height (40px) and text size (18px) as the scan
+   mirror's "Live from scanner" pill, on the same scaled stage. */
+.fs-stage {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  left: 50%;
+  top: 50%;
+  width: 1920px;
+  height: 1080px;
+  transform-origin: center;
+  pointer-events: none;
   z-index: 10;
+}
+.fs-stage .fs {
+  position: absolute;
+  top: 52px; /* the pill's top bar */
+  right: 72px;
+  pointer-events: auto;
+}
+.display .fs {
+  height: 40px;
+  min-height: 0;
+  padding: 0 18px;
+  gap: 10px;
+  font: 600 18px/1 'Roboto Mono', ui-monospace, 'SF Mono', Menlo, monospace; /* the pill's font */
+  letter-spacing: 0.04em;
+  text-transform: none;
   color: #fff;
   background: rgba(0, 0, 0, 0.5);
 }
+.display .fs :deep(svg) { width: 20px; height: 20px; }
 video {
   position: absolute;
   inset: 0;

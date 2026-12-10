@@ -134,7 +134,7 @@ function abort() {
   clear()
 }
 
-defineExpose({ start, cancel, complete, hide, abort })
+defineExpose({ start, cancel, complete, hide, abort, visible })
 </script>
 
 <template>
@@ -148,6 +148,8 @@ defineExpose({ start, cancel, complete, hide, abort })
         />
         <header>
           <div class="live"><i></i>Live from scanner</div>
+          <!-- the display's Fullscreen button, right of the pill -->
+          <slot name="controls" />
         </header>
 
         <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
@@ -224,6 +226,7 @@ header {
   display: flex;
   align-items: center;
   justify-content: flex-end; /* "Live from scanner" sits top right */
+  gap: 16px;
   font: 600 26px/1 var(--mono);
   letter-spacing: 0.3em;
   text-transform: uppercase;
