@@ -186,7 +186,21 @@ function resetScreen() {
   phase.value = 'idle'
 }
 
+// Only touches that land inside the scanner circle count as a palm. Anything
+// else (corners, header, buttons) is ignored and can't start or hold a scan.
+// Radius = the dotted outer ring of the scanner (402 of the HUD's 440 half-size).
+const CIRCLE_R = 402 / 440
+function inCircle(e) {
+  const hud = hudEl.value?.$el
+  if (!hud) return false
+  const r = hud.getBoundingClientRect()
+  const dx = e.clientX - (r.left + r.width / 2)
+  const dy = e.clientY - (r.top + r.height / 2)
+  return Math.hypot(dx, dy) <= (r.width / 2) * CIRCLE_R
+}
+
 function onDown(e) {
+  if (!inCircle(e)) return debugLog(e, 'outside circle: ignored')
   pointers.add(e.pointerId)
   clearTimeout(graceTimer) // hand came back in time: keep scanning
   if (phase.value === 'idle' || phase.value === 'hint') startScan()
@@ -194,7 +208,7 @@ function onDown(e) {
 }
 
 function onUp(e) {
-  pointers.delete(e.pointerId)
+  if (!pointers.delete(e.pointerId)) return // not a touch on the circle
   debugLog(e)
   if (pointers.size > 0 || palmHeld || phase.value !== 'scanning') return
   clearTimeout(graceTimer)
@@ -205,7 +219,7 @@ function onUp(e) {
 
 // Palm rejection: not a lift. Keep the scan running.
 function onCancel(e) {
-  pointers.delete(e.pointerId)
+  if (!pointers.delete(e.pointerId)) return // not a touch on the circle
   if (phase.value === 'scanning') palmHeld = true
   debugLog(e)
 }
@@ -213,12 +227,12 @@ function onCancel(e) {
 // ---- /scanner?debug: show what the device reports, to tune real palms ----
 const debug = new URLSearchParams(location.search).has('debug')
 const debugLines = ref([])
-function debugLog(e) {
+function debugLog(e, note = '') {
   if (!debug) return
   const t = new Date().toLocaleTimeString([], { hour12: false })
   const size = `${Math.round(e.width)}×${Math.round(e.height)}`
   const state = `touches=${pointers.size}${palmHeld ? ' palm-held' : ''} ${phase.value}`
-  const line = `${t} ${e.type.replace('pointer', '')} #${e.pointerId} ${e.pointerType} ${size} p=${e.pressure.toFixed(2)} @${Math.round(e.clientX)},${Math.round(e.clientY)} → ${state}`
+  const line = `${t} ${e.type.replace('pointer', '')} #${e.pointerId} ${e.pointerType} ${size} p=${e.pressure.toFixed(2)} @${Math.round(e.clientX)},${Math.round(e.clientY)} → ${note || state}`
   debugLines.value = [line, ...debugLines.value].slice(0, 14)
 }
 
