@@ -3,6 +3,9 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRealtime } from '../lib/realtime'
 import { useFullscreen } from '../lib/fullscreen'
 import { useScanProgress } from '../lib/scanProgress'
+import { scanSound } from '../lib/scanSound'
+import jobgigaLogo from '../assets/jobgiga-logo-light.svg'
+import hrgigaLogo from '../assets/hrgiga-logo-light.png'
 import FullscreenButton from '../components/FullscreenButton.vue'
 import ScanHud from '../components/scanner/ScanHud.vue'
 import ResetHud from '../components/scanner/ResetHud.vue'
@@ -52,11 +55,18 @@ const scale = ref(1)
 function fit() {
   scale.value = Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H)
 }
+// Sound needs one tap on the page first (browser rule). Any tap unlocks it,
+// e.g. the Fullscreen button when setting up the Sunmi.
+const UNLOCK_EVENTS = ['pointerup', 'touchend', 'click', 'keydown']
 onMounted(() => {
   fit()
   window.addEventListener('resize', fit)
+  for (const ev of UNLOCK_EVENTS) window.addEventListener(ev, scanSound.unlock, true)
 })
-onBeforeUnmount(() => window.removeEventListener('resize', fit))
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', fit)
+  for (const ev of UNLOCK_EVENTS) window.removeEventListener(ev, scanSound.unlock, true)
+})
 
 // ---- scan progress (drives the animation via the --p CSS variable) ----
 // --p goes only on the parts that use it (ring progress arc, palm reveal, beam,
@@ -174,6 +184,7 @@ function requestReset() {
 
 // Reset (from admin or this screen): back to the ready state.
 function resetScreen() {
+  scanSound.stop()
   stopResetting()
   clearTimeout(phaseTimer)
   clearTimeout(showTimer)
@@ -241,11 +252,13 @@ function debugLog(e, note = '') {
 function startScan() {
   palmHeld = false
   setPhase('scanning')
+  scanSound.start(HOLD_MS)
   send({ type: 'scan_start', hold: HOLD_MS })
   scan.run(HOLD_MS, complete)
 }
 
 function cancelScan() {
+  scanSound.cancel()
   scan.retract()
   send({ type: 'scan_cancel' })
   message.value = 'Keep your hand on the scanner'
@@ -257,6 +270,7 @@ function complete() {
   palmHeld = false
   successAt = performance.now()
   setPhase('success')
+  scanSound.success()
   navigator.vibrate?.(80)
   if (!send({ type: 'scan' })) return showError('Not connected to server')
   // If the server never answers, don't get stuck on "Scan complete".
@@ -282,6 +296,7 @@ watch(playing, (p) => {
 })
 
 onBeforeUnmount(() => {
+  scanSound.stop()
   stopResetting()
   scan.stop()
   clearTimeout(graceTimer)
@@ -321,7 +336,10 @@ onBeforeUnmount(() => {
       </header>
 
       <div class="heading">
-        <div class="eyebrow"><i></i>JobGiga × HRGiga Launch<i></i></div>
+        <div class="logos">
+          <img class="logo-jg" :src="jobgigaLogo" alt="JobGiga" />
+          <img class="logo-hrg" :src="hrgigaLogo" alt="HRGiga" />
+        </div>
         <Transition name="title" mode="out-in">
           <h1 :key="title" class="title">{{ title }}</h1>
         </Transition>
@@ -492,22 +510,15 @@ header {
   position: absolute;
   left: 0;
   right: 0;
-  top: 250px;
+  top: 210px; /* the logos are taller than the old text line: keeps the title in place */
   text-align: center;
   z-index: 2;
 }
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 22px;
-  font: 600 24px/1 var(--mono);
-  letter-spacing: 0.5em;
-  text-transform: uppercase;
-  color: var(--gold);
-  opacity: 0.9;
-}
-.eyebrow i { width: 56px; height: 2px; background: linear-gradient(90deg, transparent, var(--gold)); }
-.eyebrow i:last-child { transform: scaleX(-1); }
+/* JobGiga + HRGiga logos above the title, same as the TV. */
+.logos { display: flex; justify-content: center; align-items: center; gap: 48px; }
+.logos img { display: block; width: auto; }
+.logo-jg { height: 64px; }
+.logo-hrg { height: 53px; }
 .title {
   margin: 28px 0 0;
   font: 600 78px/1.1 var(--sans);

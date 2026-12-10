@@ -5,6 +5,8 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useScanProgress } from '../../lib/scanProgress'
 import ScanHud from './ScanHud.vue'
 import CircuitBackdrop from './CircuitBackdrop.vue'
+import jobgigaLogo from '../../assets/jobgiga-logo-light.svg'
+import hrgigaLogo from '../../assets/hrgiga-logo-light.png'
 
 // Quick taps never reach the screen: show only once the hand has been down this long.
 const SHOW_AFTER_MS = 180
@@ -145,14 +147,16 @@ defineExpose({ start, cancel, complete, hide, abort })
           :sides="LEFT_ONLY" :run-step="60" :corners="NO_CORNERS" :particles="34"
         />
         <header>
-          <div class="brand"><span class="mark"></span>JobGiga × HRGiga</div>
           <div class="live"><i></i>Live from scanner</div>
         </header>
 
         <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
 
         <div class="info">
-          <div class="eyebrow"><i></i>JobGiga × HRGiga Launch</div>
+          <div class="logos">
+            <img class="logo-jg" :src="jobgigaLogo" alt="JobGiga" />
+            <img class="logo-hrg" :src="hrgigaLogo" alt="HRGiga" />
+          </div>
           <Transition name="title" mode="out-in">
             <h1 :key="text.title" class="title">{{ text.title }}</h1>
           </Transition>
@@ -219,18 +223,10 @@ header {
   top: 52px;
   display: flex;
   align-items: center;
-  gap: 40px; /* all on the left: the display's Fullscreen button lives top right */
+  justify-content: flex-end; /* "Live from scanner" sits top right */
   font: 600 26px/1 var(--mono);
   letter-spacing: 0.3em;
   text-transform: uppercase;
-}
-.brand { display: flex; align-items: center; gap: 16px; text-transform: none; } /* keep JobGiga's casing */
-.mark {
-  width: 20px;
-  height: 20px;
-  border: 3px solid var(--teal);
-  transform: rotate(45deg);
-  box-shadow: 0 0 12px rgba(7, 188, 202, 0.7);
 }
 .live {
   display: flex;
@@ -265,16 +261,11 @@ header {
   justify-content: center;
   gap: 22px;
 }
-.eyebrow {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  font: 600 24px/1 var(--mono);
-  letter-spacing: 0.45em;
-  text-transform: uppercase;
-  color: var(--gold);
-}
-.eyebrow i { width: 56px; height: 2px; background: linear-gradient(90deg, transparent, var(--gold)); }
+/* JobGiga + HRGiga logos above the title (white wordmarks for the dark screen). */
+.logos { display: flex; align-items: center; gap: 54px; margin-bottom: 8px; }
+.logos img { display: block; width: auto; }
+.logo-jg { height: 72px; }
+.logo-hrg { height: 60px; }
 .title {
   margin: 4px 0 6px;
   font: 600 80px/1.05 var(--sans);
