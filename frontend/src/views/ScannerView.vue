@@ -338,16 +338,15 @@ onBeforeUnmount(() => {
       <CircuitBackdrop :active="phase === 'scanning'" />
 
       <header>
-        <div class="brand"><span class="mark"></span>JobGiga × HRGiga</div>
         <div class="status">
           <span class="dot" :class="{ on: connected && displayOnline, warn: connected && !displayOnline }"></span>
           {{ statusText }}
-          <FullscreenButton
-            v-if="fullscreen.supported"
-            :active="fullscreen.isFullscreen.value"
-            @click="fullscreen.toggle"
-          />
         </div>
+        <FullscreenButton
+          v-if="fullscreen.supported"
+          :active="fullscreen.isFullscreen.value"
+          @click="fullscreen.toggle"
+        />
       </header>
 
       <div class="heading">
@@ -357,6 +356,11 @@ onBeforeUnmount(() => {
         </div>
         <Transition name="title" mode="out-in">
           <h1 :key="title" class="title">{{ title }}</h1>
+        </Transition>
+        <Transition name="title">
+          <p v-if="phase === 'idle' || phase === 'hint'" class="guide">
+            Please place your palm gently<br />on the circle and hold steady.
+          </p>
         </Transition>
       </div>
 
@@ -506,24 +510,9 @@ header {
   right: 64px;
   top: 60px;
   display: flex;
-  justify-content: space-between;
+  justify-content: space-between; /* status on the left, Fullscreen on the right */
   align-items: center;
   z-index: 2;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  font: 600 28px/1 var(--mono);
-  letter-spacing: 0.32em;
-  color: var(--pale);
-}
-.mark {
-  width: 22px;
-  height: 22px;
-  border: 3px solid var(--teal);
-  transform: rotate(45deg);
-  box-shadow: 0 0 12px rgba(7, 188, 202, 0.7);
 }
 .status {
   display: flex;
@@ -533,8 +522,7 @@ header {
   letter-spacing: 0.08em;
   color: rgba(230, 249, 250, 0.85);
 }
-.status :deep(.fs-btn) {
-  margin-left: 10px;
+header :deep(.fs-btn) {
   min-height: 60px;
   padding: 0 24px;
   gap: 10px;
@@ -542,7 +530,7 @@ header {
   border-color: rgba(7, 188, 202, 0.45);
   background: rgba(7, 188, 202, 0.08);
 }
-.status :deep(.fs-btn svg) { width: 24px; height: 24px; }
+header :deep(.fs-btn svg) { width: 24px; height: 24px; }
 .dot { width: 14px; height: 14px; border-radius: 50%; background: #5b6b75; }
 .dot.on { background: var(--mint); box-shadow: 0 0 12px var(--mint); animation: pulse-dot 2s ease-in-out infinite; }
 .dot.warn { background: var(--gold); box-shadow: 0 0 10px var(--gold); }
@@ -568,6 +556,13 @@ header {
   text-transform: uppercase;
   color: #eafdfd;
   text-shadow: 0 0 28px rgba(7, 188, 202, 0.75), 0 0 2px rgba(255, 255, 255, 0.6);
+}
+/* Instruction under "Ready to launch" for the person about to scan. */
+.guide {
+  margin: 22px 0 0;
+  font: 400 32px/1.3 var(--sans);
+  letter-spacing: 0.02em;
+  color: rgba(230, 249, 250, 0.82);
 }
 .success .title { color: #eafff8; text-shadow: 0 0 30px rgba(79, 245, 200, 0.9); }
 .error .title, .hint .title { text-shadow: 0 0 28px rgba(255, 122, 138, 0.75); }
