@@ -280,7 +280,11 @@ onBeforeUnmount(() => {
           <div class="item-frame">
             <span class="corner tl"></span><span class="corner tr"></span>
             <span class="corner bl"></span><span class="corner br"></span>
-            <img :src="shownItem.imageUrl" :alt="shownItem.name" />
+            <div class="card3d">
+              <img :src="shownItem.imageUrl" :alt="shownItem.name" />
+              <span class="holo"></span>
+              <span class="glare"></span>
+            </div>
           </div>
           <h2>{{ shownItem.name }}</h2>
           <div class="playing">
@@ -504,13 +508,69 @@ header {
   padding: 44px;
   background: radial-gradient(circle, rgba(0, 137, 144, 0.25), transparent 70%);
 }
-.item-frame img {
+.item-frame { perspective: 1600px; }
+.card3d {
+  position: relative;
+  display: grid;
   max-width: 100%;
   max-height: 100%;
+  border-radius: 18px;
+  transform-style: preserve-3d;
+  animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1), tilt 5s ease-in-out 0.6s infinite;
+}
+.card3d img {
+  max-width: 100%;
+  max-height: 792px;
   object-fit: contain;
   border-radius: 18px;
-  box-shadow: 0 0 0 2px rgba(7, 188, 202, 0.5), 0 0 60px rgba(7, 188, 202, 0.35);
-  animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1);
+  box-shadow:
+    0 0 0 2px rgba(7, 188, 202, 0.5),
+    0 30px 60px rgba(0, 0, 0, 0.55),
+    0 0 60px rgba(7, 188, 202, 0.35);
+}
+/* moving light sheen sells the 3D tilt */
+.glare {
+  position: absolute;
+  inset: 0;
+  border-radius: 18px;
+  pointer-events: none;
+  background: linear-gradient(135deg, transparent 30%, rgba(255, 255, 255, 0.35) 48%, transparent 66%);
+  background-size: 250% 100%;
+  mix-blend-mode: soft-light;
+  animation: glare 5s ease-in-out 0.6s infinite;
+}
+/* holographic foil: rainbow sheen that shifts as the card rocks */
+.holo {
+  position: absolute;
+  inset: 0;
+  border-radius: 18px;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.07) 0 2px, transparent 2px 5px),
+    linear-gradient(125deg,
+      #ff6ec4 0%, #ffd36e 15%, #7dffb3 30%, #6ee7ff 45%,
+      #a78bfa 60%, #ff6ec4 75%, #ffd36e 90%, #7dffb3 100%);
+  background-size: 100% 100%, 300% 300%;
+  mix-blend-mode: multiply;
+  opacity: 0.35;
+  animation: holo 5s ease-in-out 0.6s infinite;
+}
+@keyframes holo {
+  0%, 100% { background-position: 0 0, 50% 50%; }
+  25% { background-position: 0 0, 0% 0%; }
+  75% { background-position: 0 0, 100% 100%; }
+}
+@keyframes tilt {
+  /* rocks on the bottom-left/top-right diagonal: top-left corner, then bottom-right, comes forward */
+  0%, 100% { transform: rotate3d(1, -1, 0, 0deg); }
+  25% { transform: rotate3d(1, -1, 0, 7deg); }
+  75% { transform: rotate3d(1, -1, 0, -7deg); }
+}
+
+@keyframes glare {
+  0%, 100% { background-position: 50% 0; }
+  25% { background-position: 100% 0; }
+  75% { background-position: 0% 0; }
 }
 .corner { position: absolute; width: 90px; height: 90px; border: 6px solid var(--teal); filter: drop-shadow(0 0 8px rgba(7, 188, 202, 0.8)); }
 .tl { left: 0; top: 0; border-right: 0; border-bottom: 0; border-top-left-radius: 20px; }
