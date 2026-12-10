@@ -55,17 +55,31 @@ const scale = ref(1)
 function fit() {
   scale.value = Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H)
 }
-// Sound needs one tap on the page first (browser rule). Any tap unlocks it,
-// e.g. the Fullscreen button when setting up the Sunmi.
+// ---- "Tap to start" ----
+// Browsers only allow sound after the page has been tapped, and a touch only
+// counts when the finger lifts: a palm going down doesn't. So until the first
+// tap the scanner shows "Tap to start" (palms can't start a scan under it).
+// That tap turns on the sound and, on the Sunmi, fullscreen.
+const hasAudio = !!(window.AudioContext || window.webkitAudioContext)
+const started = ref(!hasAudio || !!navigator.userActivation?.hasBeenActive)
 const UNLOCK_EVENTS = ['pointerup', 'touchend', 'click', 'keydown']
+function onAnyTap(e) {
+  scanSound.unlock()
+  if (started.value) return
+  started.value = true
+  // A finger lift counts as a user gesture, so fullscreen is allowed here too.
+  if (e.type === 'pointerup' && e.pointerType !== 'mouse' && fullscreen.supported && !fullscreen.isFullscreen.value) {
+    fullscreen.toggle()
+  }
+}
 onMounted(() => {
   fit()
   window.addEventListener('resize', fit)
-  for (const ev of UNLOCK_EVENTS) window.addEventListener(ev, scanSound.unlock, true)
+  for (const ev of UNLOCK_EVENTS) window.addEventListener(ev, onAnyTap, true)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', fit)
-  for (const ev of UNLOCK_EVENTS) window.removeEventListener(ev, scanSound.unlock, true)
+  for (const ev of UNLOCK_EVENTS) window.removeEventListener(ev, onAnyTap, true)
 })
 
 // ---- scan progress (drives the animation via the --p CSS variable) ----
@@ -211,6 +225,7 @@ function inCircle(e) {
 }
 
 function onDown(e) {
+  if (!started.value) return debugLog(e, 'tap to start first')
   if (!inCircle(e)) return debugLog(e, 'outside circle: ignored')
   pointers.add(e.pointerId)
   clearTimeout(graceTimer) // hand came back in time: keep scanning
@@ -396,6 +411,17 @@ onBeforeUnmount(() => {
         <span class="clock">{{ clock }}</span>
       </footer>
     </div>
+
+    <!-- First tap: turns on sound (browser rule) and fullscreen. -->
+    <Transition name="gate">
+      <div v-if="!started" class="start-gate">
+        <div class="gate-box">
+          <h1>Palm scanner</h1>
+          <p>Tap anywhere to start.<br />This turns on sound.</p>
+          <small>Fullscreen turns on with the same tap.</small>
+        </div>
+      </div>
+    </Transition>
   </div>
 </template>
 
@@ -436,6 +462,22 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   pointer-events: none;
 }
+/* ---- "Tap to start" (until the first tap): same look as the TV's start screen ---- */
+.start-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.85);
+}
+.gate-box { text-align: center; color: #e5e7eb; }
+.gate-box h1 { margin: 0 0 12px; font-size: 32px; }
+.gate-box p { margin: 0 0 16px; font-size: 18px; line-height: 1.5; opacity: 0.85; }
+.gate-box small { opacity: 0.5; }
+.gate-leave-active { transition: opacity 0.35s ease; }
+.gate-leave-to { opacity: 0; }
+
 /* Faint full-screen grid (also fills any space around the stage). */
 .scanner::before {
   content: '';

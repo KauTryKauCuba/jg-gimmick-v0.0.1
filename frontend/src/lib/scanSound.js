@@ -6,9 +6,11 @@
 //   cancel()       hand lifted too early: short falling two-tone
 //   stop()         silence (reset)
 //
-// Browsers only allow sound after the page has been tapped once. unlock() is
-// called on every tap; until then the scanner stays silent (tapping the
-// Fullscreen button when setting up the Sunmi is enough).
+// Browsers only allow sound after the page has been tapped once, and a touch
+// only counts when the finger lifts (putting a palm down doesn't). So the
+// scanner shows "Tap to start" until that first tap, and unlock() is called on
+// every tap. If Android pauses the audio later (screen dims or sleeps), the
+// next sound wakes it up again: no new tap is needed once the page was tapped.
 
 export function createScanSound(makeContext) {
   let ctx = null
@@ -31,10 +33,24 @@ export function createScanSound(makeContext) {
   }
 
   const ready = () => ctx?.state === 'running'
+  let token = 0 // bumped by every new sound, so a late resume never plays an old one
 
   function unlock() {
     const c = setup()
-    if (c?.state === 'suspended') c.resume().catch(() => {})
+    if (c && c.state !== 'running') c.resume().catch(() => {})
+  }
+
+  // Play now if the audio is running; otherwise wake it and play once it is
+  // (only if that happens within `maxWait` ms and nothing newer was asked for).
+  function whenReady(play, maxWait) {
+    const my = ++token
+    if (ready()) return play(0)
+    if (!ctx) return
+    const t0 = performance.now()
+    ctx.resume().then(() => {
+      const late = performance.now() - t0
+      if (my === token && ready() && late <= maxWait) play(late)
+    }).catch(() => {})
   }
 
   // A single enveloped tone, optionally gliding to `to` Hz.
@@ -76,7 +92,10 @@ export function createScanSound(makeContext) {
   }
 
   function start(holdMs) {
-    if (!ready()) return
+    whenReady((late) => playScan(holdMs - late), holdMs - 400)
+  }
+
+  function playScan(holdMs) {
     stopScan(0.03)
     const t = ctx.currentTime + 0.01
     const hold = holdMs / 1000
@@ -139,7 +158,10 @@ export function createScanSound(makeContext) {
   }
 
   function success() {
-    if (!ready()) return
+    whenReady(playSuccess, 400)
+  }
+
+  function playSuccess() {
     stopScan(0.05)
     const t = ctx.currentTime + 0.02
     // E5 → B5 → E6, each with a faint octave shimmer.
@@ -151,14 +173,20 @@ export function createScanSound(makeContext) {
   }
 
   function cancel() {
-    if (!ready()) return
+    whenReady(playCancel, 400)
+  }
+
+  function playCancel() {
     stopScan(0.05)
     const t = ctx.currentTime + 0.02
     tone(t, { freq: 520, to: 400, dur: 0.15, vol: 0.12, type: 'triangle' })
     tone(t + 0.16, { freq: 400, to: 270, dur: 0.24, vol: 0.12, type: 'triangle' })
   }
 
-  const stop = () => ready() && stopScan(0.05)
+  function stop() {
+    token++
+    if (ready()) stopScan(0.05)
+  }
 
   return { unlock, start, success, cancel, stop }
 }
