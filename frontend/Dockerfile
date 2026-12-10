@@ -3,6 +3,8 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
+# Deploy time shown on the home page. A new value on every deploy also forces a fresh build.
+ARG BUILD_TIME
 RUN npm run build
 
 FROM nginx:1-alpine

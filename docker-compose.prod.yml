@@ -1,6 +1,6 @@
 # Production stack. On the VPS:
 #   cp .env.example .env   # then set a strong POSTGRES_PASSWORD
-#   docker compose -f docker-compose.prod.yml up -d --build
+#   BUILD_TIME=$(date -u +%FT%TZ) docker compose -f docker-compose.prod.yml up -d --build
 name: gimmick-prod
 
 services:
@@ -34,7 +34,10 @@ services:
         condition: service_healthy
 
   web:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        BUILD_TIME: ${BUILD_TIME:-}
     restart: unless-stopped
     ports:
       - "${WEB_PORT:-4800}:80"

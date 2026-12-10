@@ -61,10 +61,11 @@ docker compose -f docker-compose.prod.yml up -d --build
 
 Open `http://<vps-ip>:4800`.
 
-Update after pushing new code:
+Update after pushing new code (bump `"version"` in `frontend/package.json` first; the home page shows
+`Updated: v0.0.x <deploy time>` so you can tell which version is live):
 
 ```bash
-git pull && docker compose -f docker-compose.prod.yml up -d --build
+git pull && BUILD_TIME=$(date -u +%FT%TZ) docker compose -f docker-compose.prod.yml up -d --build
 ```
 
 Useful:
