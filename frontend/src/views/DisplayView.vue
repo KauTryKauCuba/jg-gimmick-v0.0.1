@@ -103,7 +103,7 @@ async function start(p) {
 // When the video played to the end, show the after-video image (if one is set).
 function finish(completed = false) {
   if (!currentScan) return
-  send({ type: 'ended', scanId: currentScan })
+  send({ type: 'ended', scanId: currentScan, completed })
   const { endImageUrl, endImageSeconds } = settings.value
   if (completed && endImageUrl) {
     showEnd.value = true // appears under the video before it fades out: no flash

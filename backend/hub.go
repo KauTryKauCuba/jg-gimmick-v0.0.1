@@ -140,6 +140,8 @@ func (c *Client) readLoop(ctx context.Context) {
 			RTT    int64  `json:"rtt"`
 			ScanID string `json:"scanId"`
 			Hold   int64  `json:"hold"`
+			// Completed is true when the display played the video to the end.
+			Completed bool `json:"completed"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
 			continue
@@ -169,15 +171,20 @@ func (c *Client) readLoop(ctx context.Context) {
 			}
 		case "ended":
 			if c.Role == RoleDisplay {
-				c.hub.clearIf(msg.ScanID, "Video finished")
+				reason := "Video could not play"
+				if msg.Completed {
+					reason = reasonFinished
+				}
+				c.hub.clearIf(msg.ScanID, reason)
 			}
 		case "stop":
 			if c.Role == RoleAdmin {
 				c.hub.clearIf("", "Stopped by admin")
 			}
 		case "reset":
-			if c.Role == RoleAdmin {
-				c.hub.reset()
+			// The scanner can reset too, from its "Resetting system" screen.
+			if c.Role == RoleAdmin || c.Role == RoleScanner {
+				c.hub.reset(c.Role)
 			}
 		}
 	}
@@ -332,11 +339,13 @@ func (h *Hub) scan(from *Client) {
 
 // reset puts every screen back to its ready state: stops the video and tells the
 // scanner and displays to drop whatever they are showing (scan, after-video image).
-func (h *Hub) reset() {
-	h.clearIf("", "Reset by admin")
+func (h *Hub) reset(by string) {
+	h.clearIf("", "Reset by "+by)
 	h.broadcast(mustJSON(map[string]any{"type": "reset"}), RoleScanner, RoleDisplay)
-	h.logf("info", "Screens reset by admin")
+	h.logf("info", "Screens reset by %s", by)
 }
+
+const reasonFinished = "Video finished"
 
 // clearIf stops playback. An empty scanID clears whatever is playing.
 func (h *Hub) clearIf(scanID, reason string) {
@@ -351,7 +360,9 @@ func (h *Hub) clearIf(scanID, reason string) {
 		h.timer.Stop()
 		h.timer = nil
 	}
-	h.broadcastLocked(h.stateMsgLocked())
+	// "finished" tells the scanner the video played to the end, so the TV is
+	// now showing the after-video image.
+	h.broadcastLocked(mustJSON(map[string]any{"type": "state", "playing": nil, "finished": reason == reasonFinished}))
 	h.mu.Unlock()
 	h.logf("info", "%s: \"%s\"", reason, name)
 }

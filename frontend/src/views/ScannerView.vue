@@ -5,6 +5,7 @@ import { useFullscreen } from '../lib/fullscreen'
 import { useScanProgress } from '../lib/scanProgress'
 import FullscreenButton from '../components/FullscreenButton.vue'
 import ScanHud from '../components/scanner/ScanHud.vue'
+import ResetHud from '../components/scanner/ResetHud.vue'
 import CircuitBackdrop from '../components/scanner/CircuitBackdrop.vue'
 
 const fullscreen = useFullscreen({ portrait: true })
@@ -19,15 +20,19 @@ const GRACE_MS = 500
 // Design size of the stage (Sunmi Flex in portrait). It is scaled to fit any screen.
 const STAGE_W = 1080
 const STAGE_H = 1920
+// After a video, the reset button unlocks after this many seconds.
+const RESET_LOCK_S = 15
 
-const { connected, presence, playing, send } = useRealtime('scanner', {
+const { connected, presence, playing, settings, send } = useRealtime('scanner', {
   onMessage(msg) {
     if (msg.type === 'error') showError(msg.message)
     if (msg.type === 'reset') resetScreen()
+    // Video played to the end: the TV now shows the after-video image.
+    if (msg.type === 'state' && msg.finished && phase.value === 'showing') startResetting()
   },
 })
 
-// idle | hint | scanning | success | showing | error
+// idle | hint | scanning | success | showing | resetting | error
 const phase = ref('idle')
 const message = ref('')
 const shownItem = ref(null)
@@ -78,6 +83,7 @@ const title = computed(() => {
     case 'success': return 'Go for launch'
     case 'error': return 'Try again'
     case 'showing': return "We're live!"
+    case 'resetting': return 'Resetting system'
     default: return 'Ready to launch'
   }
 })
@@ -123,8 +129,43 @@ function showError(text) {
   setPhase('error', 3000)
 }
 
-// Admin pressed "Reset screens": back to the ready state.
+// ---- "Resetting system" (after a video, while the TV shows the after-video image) ----
+// The reset button unlocks after RESET_LOCK_S; tapping it resets every screen.
+// If nobody taps, the scanner goes back to ready when the TV image times out.
+const resetLeft = ref(0)
+let resetTick = 0
+let resetEndTimer = 0
+
+function startResetting() {
+  const { endImageUrl, endImageSeconds } = settings.value
+  if (!endImageUrl) return setPhase('idle') // no after-video image: nothing to reset
+  setPhase('resetting')
+  resetLeft.value = RESET_LOCK_S
+  clearInterval(resetTick)
+  resetTick = setInterval(() => {
+    if (--resetLeft.value <= 0) clearInterval(resetTick)
+  }, 1000)
+  clearTimeout(resetEndTimer)
+  resetEndTimer = setTimeout(() => {
+    if (phase.value === 'resetting') resetScreen()
+  }, endImageSeconds * 1000)
+}
+
+function stopResetting() {
+  clearInterval(resetTick)
+  clearTimeout(resetEndTimer)
+  resetLeft.value = 0
+}
+
+function requestReset() {
+  if (resetLeft.value > 0) return
+  if (!send({ type: 'reset' })) showError('Not connected to server')
+  // The server answers with "reset", which brings this screen back to ready.
+}
+
+// Reset (from admin or this screen): back to the ready state.
 function resetScreen() {
+  stopResetting()
   clearTimeout(phaseTimer)
   clearTimeout(showTimer)
   clearTimeout(graceTimer)
@@ -218,6 +259,7 @@ watch(playing, (p) => {
 })
 
 onBeforeUnmount(() => {
+  stopResetting()
   scan.stop()
   clearTimeout(graceTimer)
   clearTimeout(phaseTimer)
@@ -263,7 +305,20 @@ onBeforeUnmount(() => {
       </div>
 
       <Transition name="swap" mode="out-in">
-        <div v-if="phase !== 'showing'" key="scan" class="scan-area">
+        <div v-if="phase === 'resetting'" key="reset" class="scan-area">
+          <ResetHud class="hud" :left="resetLeft" :total="RESET_LOCK_S" />
+
+          <div class="readout">
+            <div class="state-label" :class="{ ready: resetLeft <= 0 }">
+              {{ resetLeft > 0 ? 'Reset available in ' + resetLeft + 's' : 'System ready to reset' }}
+            </div>
+            <button class="reset-btn" :disabled="resetLeft > 0" @click="requestReset">
+              Reset system
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="phase !== 'showing'" key="scan" class="scan-area">
           <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
 
           <div class="readout">
@@ -488,6 +543,31 @@ header {
   text-align: center;
 }
 
+/* ---- resetting system (after a video): same ring and readout as the scan ---- */
+.state-label.ready { color: var(--mint); }
+.reset-btn {
+  margin-top: 22px;
+  min-width: 620px;
+  padding: 40px 60px;
+  border-radius: 999px;
+  border: 3px solid var(--teal);
+  background: rgba(7, 188, 202, 0.18);
+  color: #eafff8;
+  font: 700 52px/1 var(--sans);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  box-shadow: 0 0 40px rgba(7, 188, 202, 0.45);
+  cursor: pointer;
+}
+.reset-btn:active { transform: scale(0.97); background: rgba(7, 188, 202, 0.35); }
+.reset-btn:disabled {
+  border-color: rgba(7, 188, 202, 0.3);
+  background: rgba(7, 188, 202, 0.05);
+  color: rgba(234, 255, 248, 0.35);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
 /* ---- item (after a scan) ---- */
 .item {
   position: absolute;
@@ -548,11 +628,11 @@ header {
   background:
     repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.07) 0 2px, transparent 2px 5px),
     linear-gradient(125deg,
-      #ff6ec4 0%, #ffd36e 15%, #7dffb3 30%, #6ee7ff 45%,
-      #a78bfa 60%, #ff6ec4 75%, #ffd36e 90%, #7dffb3 100%);
+      #9aa4b1 0%, #ffffff 15%, #c3ccd8 30%, #e9eef5 45%,
+      #a7b1bf 60%, #ffffff 75%, #c9d0dc 90%, #9aa4b1 100%);
   background-size: 100% 100%, 300% 300%;
   mix-blend-mode: multiply;
-  opacity: 0.35;
+  opacity: 0.55;
   animation: holo 5s ease-in-out 0.6s infinite;
 }
 @keyframes holo {
@@ -563,8 +643,8 @@ header {
 @keyframes tilt {
   /* rocks on the bottom-left/top-right diagonal: top-left corner, then bottom-right, comes forward */
   0%, 100% { transform: rotate3d(1, -1, 0, 0deg); }
-  25% { transform: rotate3d(1, -1, 0, 7deg); }
-  75% { transform: rotate3d(1, -1, 0, -7deg); }
+  25% { transform: rotate3d(1, -1, 0, 3.5deg); }
+  75% { transform: rotate3d(1, -1, 0, -3.5deg); }
 }
 
 @keyframes glare {
