@@ -3,6 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRealtime } from '../lib/realtime'
 import ImageSlot from '../components/ImageSlot.vue'
 import FilePick from '../components/FilePick.vue'
+import LaunchCard from '../components/scanner/LaunchCard.vue'
 import { fmtDur } from '../lib/format'
 
 const logs = ref([])
@@ -74,7 +75,21 @@ function sendForm(method, url, fd, onProgress) {
   })
 }
 
-const form = reactive({ name: '', image: null, video: null })
+// A local preview URL for a picked photo (freed when replaced or on leave).
+function usePickedUrl(getFile) {
+  const url = ref('')
+  watch(getFile, (f) => {
+    if (url.value) URL.revokeObjectURL(url.value)
+    url.value = f ? URL.createObjectURL(f) : ''
+  })
+  onBeforeUnmount(() => url.value && URL.revokeObjectURL(url.value))
+  return url
+}
+
+const DEFAULT_CARD_TEXT = 'Thank you'
+const emptyForm = () => ({ name: '', video: null, cardText: DEFAULT_CARD_TEXT, launcherName: '', launcher: null })
+const form = reactive(emptyForm())
+const formPhoto = usePickedUrl(() => form.launcher)
 const formKey = ref(0)
 const uploading = ref(false)
 const uploadPct = ref(0)
@@ -82,14 +97,16 @@ const uploadError = ref('')
 
 async function upload() {
   uploadError.value = ''
-  if (!form.name.trim() || !form.image || !form.video) {
-    uploadError.value = 'Name, image and video are all required.'
+  if (!form.name.trim() || !form.video) {
+    uploadError.value = 'Name and video are required.'
     return
   }
   const fd = new FormData()
   fd.append('name', form.name.trim())
-  fd.append('image', form.image)
   fd.append('video', form.video)
+  fd.append('cardText', form.cardText.trim())
+  if (form.launcherName.trim()) fd.append('launcherName', form.launcherName.trim())
+  if (form.launcher) fd.append('launcher', form.launcher)
 
   uploading.value = true
   uploadPct.value = 0
@@ -99,19 +116,29 @@ async function upload() {
     uploadError.value = err
     return
   }
-  Object.assign(form, { name: '', image: null, video: null })
+  Object.assign(form, emptyForm())
   formKey.value++ // remount the form: clears file inputs and previews
   loadItems()
 }
 
 // ---- edit an item (one at a time) ----
 const editId = ref(null)
-const edit = reactive({ name: '', image: null, video: null, busy: false, pct: 0, error: '' })
+const edit = reactive({
+  name: '', video: null, cardText: '', launcherName: '', launcher: null, removeLauncher: false,
+  busy: false, pct: 0, error: '',
+})
+const editPhoto = usePickedUrl(() => edit.launcher)
 
 function startEdit(it) {
-  Object.assign(edit, { name: it.name, image: null, video: null, busy: false, pct: 0, error: '' })
+  Object.assign(edit, {
+    name: it.name, video: null, cardText: it.cardText ?? DEFAULT_CARD_TEXT, launcherName: it.launcherName ?? '',
+    launcher: null, removeLauncher: false, busy: false, pct: 0, error: '',
+  })
   editId.value = it.id
 }
+
+// What the card will look like after saving.
+const editPreviewPhoto = (it) => (edit.launcher ? editPhoto.value : edit.removeLauncher ? '' : it.launcherUrl)
 
 async function saveEdit(it) {
   edit.error = ''
@@ -123,8 +150,13 @@ async function saveEdit(it) {
   // Only send what changed.
   const fd = new FormData()
   if (name !== it.name) fd.append('name', name)
-  if (edit.image) fd.append('image', edit.image)
   if (edit.video) fd.append('video', edit.video)
+  const cardText = edit.cardText.trim()
+  if (cardText !== it.cardText) fd.append('cardText', cardText)
+  const launcherName = edit.launcherName.trim()
+  if (launcherName !== it.launcherName) fd.append('launcherName', launcherName)
+  if (edit.launcher) fd.append('launcher', edit.launcher)
+  else if (edit.removeLauncher) fd.append('removeLauncher', '1')
   if (![...fd.keys()].length) {
     editId.value = null
     return
@@ -158,25 +190,36 @@ const activeItem = computed(() => items.value.find((i) => i.active))
 // Video length per item id, read from the thumbnail's metadata.
 const durations = reactive({})
 
-// ---- display images ----
-const endSeconds = ref(10)
-const endSecondsError = ref('')
-// Keep the input in sync with the server (and other admin tabs).
-watch(() => settings.value.endImageSeconds, (v) => (endSeconds.value = v), { immediate: true })
-
-async function saveEndSeconds() {
-  endSecondsError.value = ''
-  const seconds = Math.round(Number(endSeconds.value))
-  const res = await fetch('/api/settings/end-image-seconds', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ seconds }),
-  })
-  if (!res.ok) {
-    endSecondsError.value = (await res.json().catch(() => ({}))).error || 'Could not save'
-    endSeconds.value = settings.value.endImageSeconds
+// ---- display images / timings ----
+// A number-of-seconds setting, kept in sync with the server (and other admin tabs).
+function useSecondsSetting(key, url) {
+  const value = ref(0)
+  const error = ref('')
+  watch(() => settings.value[key], (v) => (value.value = v), { immediate: true })
+  async function save() {
+    error.value = ''
+    // An emptied box isn't 0 (that would turn the countdown off): put the saved value back.
+    if (value.value === '' || !Number.isFinite(Number(value.value))) {
+      value.value = settings.value[key]
+      return
+    }
+    const seconds = Math.round(Number(value.value))
+    const res = await fetch(url, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds }),
+    })
+    if (!res.ok) {
+      error.value = (await res.json().catch(() => ({}))).error || 'Could not save'
+      value.value = settings.value[key]
+    }
   }
+  return { value, error, save }
 }
+const { value: endSeconds, error: endSecondsError, save: saveEndSeconds } =
+  useSecondsSetting('endImageSeconds', '/api/settings/end-image-seconds')
+const { value: countdownSeconds, error: countdownError, save: saveCountdown } =
+  useSecondsSetting('countdownSeconds', '/api/settings/countdown-seconds')
 </script>
 
 <template>
@@ -255,7 +298,7 @@ async function saveEndSeconds() {
     <section class="card">
       <div class="card-head">
         <h2>Display images</h2>
-        <span class="muted small">Standby image → scan → video → after-video image → standby image</span>
+        <span class="muted small">Standby image → scan → countdown → video → after-video image → standby image</span>
       </div>
       <div class="slots">
         <ImageSlot
@@ -290,6 +333,21 @@ async function saveEndSeconds() {
       <p class="muted small tip">
         Best size: <b>1920×1080 px</b> (16:9), JPG or PNG, under 2 MB. Use 3840×2160 only if the TV is 4K.
       </p>
+      <div class="countdown-setting">
+        <label class="seconds">
+          Countdown on the TV before the video
+          <input
+            v-model="countdownSeconds"
+            type="number"
+            min="0"
+            max="60"
+            @change="saveCountdown"
+            @keyup.enter="$event.target.blur()"
+          />
+          seconds (0 = no countdown)
+        </label>
+        <p v-if="countdownError" class="error">{{ countdownError }}</p>
+      </div>
     </section>
 
     <div class="grid">
@@ -301,13 +359,29 @@ async function saveEndSeconds() {
         </div>
 
         <form :key="formKey" class="upload" @submit.prevent="upload">
-          <input v-model="form.name" placeholder="Item name" maxlength="100" />
-          <FilePick kind="image" @pick="form.image = $event">
-            Image: shown on the Sunmi while the video plays · best <b>1080×1080 px</b> square
-          </FilePick>
-          <FilePick kind="video" @pick="form.video = $event">
-            Video: plays on the TV · best <b>MP4 (H.264), 1920×1080</b>
-          </FilePick>
+          <div class="card-form">
+            <div class="fields">
+              <input v-model="form.name" placeholder="Item name" maxlength="100" />
+              <FilePick kind="video" @pick="form.video = $event">
+                Video: plays on the TV · best <b>MP4 (H.264), 1920×1080</b>
+              </FilePick>
+              <label>
+                Card text (shown on the Sunmi card)
+                <input v-model="form.cardText" placeholder="e.g. Thank you" maxlength="100" />
+              </label>
+              <label>
+                Launched by (optional)
+                <input v-model="form.launcherName" placeholder="Person's name" maxlength="100" />
+              </label>
+              <FilePick kind="image" @pick="form.launcher = $event">
+                Launcher photo (optional): shown round on the card · <b>600×600 px</b> or larger, square, face centred
+              </FilePick>
+            </div>
+            <figure class="card-preview">
+              <LaunchCard :size="240" :text="form.cardText.trim()" :photo="formPhoto" :name="form.launcherName.trim()" />
+              <figcaption>Sunmi card preview (1080×1080)</figcaption>
+            </figure>
+          </div>
           <button class="primary" :disabled="uploading">
             {{ uploading ? `Uploading ${uploadPct}%` : 'Add item' }}
           </button>
@@ -320,8 +394,8 @@ async function saveEndSeconds() {
         <div v-for="it in items" :key="it.id" class="item" :class="{ active: it.active }">
           <div class="thumbs">
             <figure>
-              <img :src="it.imageUrl" :alt="it.name" />
-              <figcaption>Sunmi</figcaption>
+              <LaunchCard :size="84" :text="it.cardText" :photo="it.launcherUrl" :name="it.launcherName" />
+              <figcaption>Sunmi card</figcaption>
             </figure>
             <figure
               class="vthumb"
@@ -348,6 +422,7 @@ async function saveEndSeconds() {
               <strong>{{ it.name }}</strong>
               <span v-if="it.active" class="pill ok">Active</span>
             </div>
+            <div v-if="it.launcherName" class="muted small">Launched by {{ it.launcherName }}</div>
             <div class="actions">
               <button v-if="!it.active" @click="activate(it)">Set active</button>
               <button @click="previewId = previewId === it.id ? null : it.id">
@@ -360,16 +435,41 @@ async function saveEndSeconds() {
           <video v-if="previewId === it.id" :src="it.videoUrl" controls autoplay playsinline class="preview"></video>
 
           <form v-if="editId === it.id" class="upload edit" @submit.prevent="saveEdit(it)">
-            <label>
-              Name
-              <input v-model="edit.name" placeholder="Item name" maxlength="100" />
-            </label>
-            <FilePick kind="image" @pick="edit.image = $event">
-              Replace image (optional) · best <b>1080×1080 px</b> square
-            </FilePick>
-            <FilePick kind="video" @pick="edit.video = $event">
-              Replace video (optional) · best <b>MP4 (H.264), 1920×1080</b>
-            </FilePick>
+            <div class="card-form">
+              <div class="fields">
+                <label>
+                  Name
+                  <input v-model="edit.name" placeholder="Item name" maxlength="100" />
+                </label>
+                <FilePick kind="video" @pick="edit.video = $event">
+                  Replace video (optional) · best <b>MP4 (H.264), 1920×1080</b>
+                </FilePick>
+                <label>
+                  Card text (shown on the Sunmi card)
+                  <input v-model="edit.cardText" placeholder="e.g. Thank you" maxlength="100" />
+                </label>
+                <label>
+                  Launched by (optional)
+                  <input v-model="edit.launcherName" placeholder="Person's name" maxlength="100" />
+                </label>
+                <FilePick kind="image" @pick="edit.launcher = $event">
+                  {{ it.launcherUrl ? 'Replace launcher photo' : 'Launcher photo' }} (optional) · <b>600×600 px</b> or larger, square, face centred
+                </FilePick>
+                <label v-if="it.launcherUrl && !edit.launcher" class="check">
+                  <input v-model="edit.removeLauncher" type="checkbox" />
+                  Remove the launcher photo
+                </label>
+              </div>
+              <figure class="card-preview">
+                <LaunchCard
+                  :size="240"
+                  :text="edit.cardText.trim()"
+                  :photo="editPreviewPhoto(it)"
+                  :name="edit.launcherName.trim()"
+                />
+                <figcaption>Sunmi card preview (1080×1080)</figcaption>
+              </figure>
+            </div>
             <div class="actions">
               <button class="primary" :disabled="edit.busy">
                 {{ edit.busy ? `Saving ${edit.pct}%` : 'Save changes' }}
@@ -437,9 +537,14 @@ button.danger { color: #fb7185; }
 .seconds { display: flex; align-items: center; gap: 8px; font-size: 14px; color: #94a3b8; }
 .seconds input { width: 72px; padding: 6px 8px; border-radius: 8px; border: 1px solid #334155; background: #111827; color: #e5e7eb; }
 .tip { margin: 16px 0 0; }
+.countdown-setting { margin-top: 20px; padding-top: 16px; border-top: 1px solid #1f2937; display: grid; gap: 6px; }
 .upload { display: grid; gap: 10px; padding: 14px; background: #0b1220; border: 1px dashed #334155; border-radius: 10px; margin-bottom: 16px; }
 .upload input:not([type='file']) { padding: 8px 10px; border-radius: 8px; border: 1px solid #334155; background: #111827; color: #e5e7eb; }
 .upload label { display: grid; gap: 4px; font-size: 13px; color: #94a3b8; }
+.upload label.check { display: flex; align-items: center; gap: 8px; }
+.card-form { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.card-form .fields { flex: 1; min-width: 260px; display: grid; gap: 10px; }
+.card-preview .launch-card { box-shadow: 0 0 0 1px #334155; }
 .progress { height: 6px; background: #1f2937; border-radius: 6px; overflow: hidden; }
 .progress div { height: 100%; background: #22d3ee; transition: width 0.2s; }
 

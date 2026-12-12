@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -23,6 +24,11 @@ const (
 	keyEndSeconds     = "end_image_seconds"
 	defaultEndSeconds = 10
 	maxEndSeconds     = 600
+
+	// Countdown on the display between a completed scan and the video (0 = none).
+	keyCountdownSeconds     = "countdown_seconds"
+	defaultCountdownSeconds = 10
+	maxCountdownSeconds     = 60
 )
 
 // DisplaySettings is everything the display needs besides the active item.
@@ -30,6 +36,7 @@ type DisplaySettings struct {
 	StandbyImageURL string `json:"standbyImageUrl"`
 	EndImageURL     string `json:"endImageUrl"`
 	EndImageSeconds int    `json:"endImageSeconds"`
+	CountdownSecs   int    `json:"countdownSeconds"`
 }
 
 func (s *server) getSetting(ctx context.Context, key string) (string, error) {
@@ -68,14 +75,20 @@ func (s *server) displaySettings(ctx context.Context) DisplaySettings {
 	ds := DisplaySettings{
 		StandbyImageURL: s.mediaURL(ctx, imageSlots["standby"]),
 		EndImageURL:     s.mediaURL(ctx, imageSlots["end"]),
-		EndImageSeconds: defaultEndSeconds,
-	}
-	if v, err := s.getSetting(ctx, keyEndSeconds); err == nil && v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			ds.EndImageSeconds = n
-		}
+		EndImageSeconds: s.intSetting(ctx, keyEndSeconds, defaultEndSeconds),
+		CountdownSecs:   s.intSetting(ctx, keyCountdownSeconds, defaultCountdownSeconds),
 	}
 	return ds
+}
+
+// intSetting reads a number setting, or def if it isn't set.
+func (s *server) intSetting(ctx context.Context, key string, def int) int {
+	if v, err := s.getSetting(ctx, key); err == nil && v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
 }
 
 func (s *server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -164,22 +177,33 @@ func (s *server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 
 // handleSetEndSeconds sets how long the after-video image shows. Body: {"seconds": 10}
 func (s *server) handleSetEndSeconds(w http.ResponseWriter, r *http.Request) {
+	s.setSeconds(w, r, keyEndSeconds, 1, maxEndSeconds, "After-video image duration set to %ds")
+}
+
+// handleSetCountdownSeconds sets the countdown before the video (0 = none). Body: {"seconds": 10}
+func (s *server) handleSetCountdownSeconds(w http.ResponseWriter, r *http.Request) {
+	s.setSeconds(w, r, keyCountdownSeconds, 0, maxCountdownSeconds, "Countdown before the video set to %ds")
+}
+
+// setSeconds stores a number of seconds (between min and max) from {"seconds": n}.
+func (s *server) setSeconds(w http.ResponseWriter, r *http.Request, key string, min, max int, logText string) {
 	var body struct {
-		Seconds int `json:"seconds"`
+		Seconds *int `json:"seconds"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body); err != nil || body.Seconds == nil {
 		writeError(w, http.StatusBadRequest, "expected JSON {\"seconds\": n}")
 		return
 	}
-	if body.Seconds < 1 || body.Seconds > maxEndSeconds {
-		writeError(w, http.StatusBadRequest, "seconds must be between 1 and 600")
+	n := *body.Seconds
+	if n < min || n > max {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("seconds must be between %d and %d", min, max))
 		return
 	}
-	if _, err := s.setSetting(r.Context(), keyEndSeconds, strconv.Itoa(body.Seconds)); err != nil {
+	if _, err := s.setSetting(r.Context(), key, strconv.Itoa(n)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.hub.logf("info", "After-video image duration set to %ds", body.Seconds)
+	s.hub.logf("info", logText, n)
 	writeJSON(w, http.StatusOK, s.settingsChanged(r.Context()))
 }
 

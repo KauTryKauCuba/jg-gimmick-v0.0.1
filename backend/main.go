@@ -72,6 +72,7 @@ func main() {
 	mux.HandleFunc("PUT /api/settings/images/{slot}", s.handleSetImage)
 	mux.HandleFunc("DELETE /api/settings/images/{slot}", s.handleDeleteImage)
 	mux.HandleFunc("PUT /api/settings/end-image-seconds", s.handleSetEndSeconds)
+	mux.HandleFunc("PUT /api/settings/countdown-seconds", s.handleSetCountdownSeconds)
 	mux.HandleFunc("GET /api/ws", s.hub.handleWS)
 	mux.Handle("GET /api/media/", s.mediaHandler())
 

@@ -9,6 +9,7 @@ import hrgigaLogo from '../assets/hrgiga-logo-light.png'
 import FullscreenButton from '../components/FullscreenButton.vue'
 import ScanHud from '../components/scanner/ScanHud.vue'
 import ResetHud from '../components/scanner/ResetHud.vue'
+import LaunchCard from '../components/scanner/LaunchCard.vue'
 import CircuitBackdrop from '../components/scanner/CircuitBackdrop.vue'
 
 const fullscreen = useFullscreen({ portrait: true })
@@ -396,7 +397,13 @@ onBeforeUnmount(() => {
             <span class="corner tl"></span><span class="corner tr"></span>
             <span class="corner bl"></span><span class="corner br"></span>
             <div class="card3d">
-              <img :src="shownItem.imageUrl" :alt="shownItem.name" />
+              <!-- 1080×1080 card (text, photo and name are set per item in Admin) -->
+              <LaunchCard
+                :size="792"
+                :text="shownItem.cardText"
+                :photo="shownItem.launcherUrl"
+                :name="shownItem.launcherName"
+              />
               <span class="holo"></span>
               <span class="glare"></span>
             </div>
@@ -669,11 +676,7 @@ header :deep(.fs-btn svg) { width: 24px; height: 24px; }
   transform-style: preserve-3d;
   animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1), tilt 5s ease-in-out 0.6s infinite;
 }
-.card3d img {
-  max-width: 100%;
-  max-height: 792px;
-  object-fit: contain;
-  border-radius: 18px;
+.card3d > .launch-card {
   box-shadow:
     0 0 0 2px rgba(7, 188, 202, 0.5),
     0 30px 60px rgba(0, 0, 0, 0.55),

@@ -9,20 +9,41 @@
 //                  two-tone "access granted" over a soft chord
 //   cancel()       hand lifted too early: the data stutters and falls away,
 //                  then a low two-tone error
+//   countdown(s)   TV only, the countdown before the video: a cinematic build-up
+//                  (rising drone, a pulse and ping every second that come faster
+//                  towards zero, a rushing riser) ending in a "liftoff" hit at zero
 //   stop()         silence (reset)
+//
+// Played on the Sunmi (ScannerView) and, in step with it, on the TV (ScanMirror).
+// The data bleeps use the same "random" pattern on both, so they never clash.
 //
 // Browsers only allow sound after the page has been tapped once, and a touch
 // only counts when the finger lifts (putting a palm down doesn't). So the
 // scanner shows "Tap to start" until that first tap, and unlock() is called on
-// every tap. If Android pauses the audio later (screen dims or sleeps), the
-// next sound wakes it up again: no new tap is needed once the page was tapped.
+// every tap (the TV unlocks with its "click anywhere to start"). If Android
+// pauses the audio later (screen dims or sleeps), the next sound wakes it up
+// again: no new tap is needed once the page was tapped.
 
+const A1 = 55
 const A3 = 220
+const A4 = 440
 const A5 = 880
 const PENTATONIC = [0, 3, 5, 7, 10] // A minor pentatonic: random notes always sound right
 const note = (base, semitones) => base * 2 ** (semitones / 12)
-const pick = (list) => list[Math.floor(Math.random() * list.length)]
+const pick = (list, rand) => list[Math.floor(rand() * list.length)]
 const lerp = (a, b, p) => a + (b - a) * p
+
+// Repeatable random numbers (mulberry32): every scan, on every screen, gets the
+// same data pattern, so the Sunmi and the TV play the same bleeps together.
+const SCAN_SEED = 20261212
+function seeded(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
 
 export function createScanSound(makeContext) {
   let ctx = null
@@ -30,6 +51,7 @@ export function createScanSound(makeContext) {
   let fx = null // send into the shared echo + reverb
   let noiseBuf = null
   let scan = null // the running scan sound: { dry, wet, nodes }
+  let count = null // the running countdown sound: { dry, wet, nodes }
 
   const level = (v) => {
     const g = ctx.createGain()
@@ -147,7 +169,7 @@ export function createScanSound(makeContext) {
   // Data stream: ONE oscillator that jumps to a new random note for every
   // bleep and is switched on and off in between, like a computer reading data.
   // Everything is a function of progress p (0 → 1), so it can speed up and climb.
-  function dataStream(t, { dur, gap, pitch, vol, dest, wet, send, nodes }) {
+  function dataStream(t, { dur, gap, pitch, vol, rand, dest, wet, send, nodes }) {
     const osc = ctx.createOscillator()
     osc.type = 'square'
     const lp = ctx.createBiquadFilter()
@@ -159,7 +181,7 @@ export function createScanSound(makeContext) {
     g.connect(level(send)).connect(wet)
     for (let at = 0; at < dur; ) {
       const p = at / dur
-      const step = gap(p) * (0.6 + Math.random() * 0.8) // uneven, like real data
+      const step = gap(p) * (0.6 + rand() * 0.8) // uneven, like real data
       const len = Math.max(0.014, Math.min(0.04, step * 0.6))
       const s = t + at
       const v = vol(p)
@@ -177,7 +199,7 @@ export function createScanSound(makeContext) {
 
   // Processing burble: a buzzy tone through a resonant filter that jumps to a
   // new random position many times a second (the classic "computing" sound).
-  function burble(t, { dur, gap, vol, volTo, dest, nodes }) {
+  function burble(t, { dur, gap, vol, volTo, rand, dest, nodes }) {
     const lp = ctx.createBiquadFilter()
     lp.type = 'lowpass'
     lp.Q.value = 12
@@ -189,7 +211,7 @@ export function createScanSound(makeContext) {
     lp.connect(g).connect(dest)
     for (let at = 0; at < dur; ) {
       const p = at / dur
-      lp.frequency.setValueAtTime(lerp(350, 700, p) * 2 ** (Math.random() * 2.5), t + at)
+      lp.frequency.setValueAtTime(lerp(350, 700, p) * 2 ** (rand() * 2.5), t + at)
       at += gap(p)
     }
     for (const f of [110, 110.7]) {
@@ -237,6 +259,7 @@ export function createScanSound(makeContext) {
     wet.connect(fx)
     const nodes = []
     const v = { dest: dry, wet, nodes }
+    const rand = seeded(SCAN_SEED)
 
     // 1. Handshake: a quick rising chirp and a blip as the palm connects.
     synth(t, { ...v, type: 'sine', freq: 500, to: 2600, glide: 0.09, dur: 0.12, vol: 0.13, send: 0.3 })
@@ -246,13 +269,13 @@ export function createScanSound(makeContext) {
     // 2. Data loading: random bleeps that get faster (≈12 → 35 a second) and
     //    reach into the higher octave more often as the scan goes on.
     const d0 = 0.16
-    dataStream(t + d0, { ...v, dur: hold - d0 - 0.02, send: 0.25,
+    dataStream(t + d0, { ...v, rand, dur: hold - d0 - 0.02, send: 0.25,
       gap: (p) => lerp(0.08, 0.028, p),
-      pitch: (p) => note(A5, pick(PENTATONIC) + (Math.random() < 0.2 + p * 0.55 ? 12 : 0)),
+      pitch: (p) => note(A5, pick(PENTATONIC, rand) + (rand() < 0.2 + p * 0.55 ? 12 : 0)),
       vol: (p) => lerp(0.035, 0.05, p) })
 
     // 3. Processing burble underneath, getting busier and a little louder.
-    burble(t + 0.1, { ...v, dur: hold - 0.05, gap: (p) => lerp(0.07, 0.035, p), vol: 0.026, volTo: 0.045 })
+    burble(t + 0.1, { ...v, rand, dur: hold - 0.05, gap: (p) => lerp(0.07, 0.035, p), vol: 0.026, volTo: 0.045 })
 
     // 4. Progress tone: a soft tone rising two octaves with the percent.
     synth(t + 0.12, { ...v, type: 'triangle', freq: 330, to: 1320, glide: hold - 0.12,
@@ -264,20 +287,23 @@ export function createScanSound(makeContext) {
     scan = { dry, wet, nodes }
   }
 
-  // Fade out and stop whatever the scan is still playing.
-  function stopScan(fade = 0.08) {
-    if (!scan) return
+  // Fade out and stop whatever a sound (scan or countdown) is still playing,
+  // including the parts scheduled for later.
+  function silence(sound, fade) {
+    if (!sound) return null
     const t = ctx.currentTime
-    for (const { gain } of [scan.dry, scan.wet]) {
+    for (const { gain } of [sound.dry, sound.wet]) {
       gain.cancelScheduledValues(t)
       gain.setValueAtTime(gain.value, t)
       gain.linearRampToValueAtTime(0, t + fade)
     }
-    for (const n of scan.nodes) {
+    for (const n of sound.nodes) {
       try { n.stop(t + fade + 0.02) } catch { /* already stopped */ }
     }
-    scan = null
+    return null
   }
+  const stopScan = (fade = 0.08) => (scan = silence(scan, fade))
+  const stopCountdown = (fade = 0.15) => (count = silence(count, fade))
 
   function success() {
     whenReady(playSuccess, 400)
@@ -320,12 +346,130 @@ export function createScanSound(makeContext) {
     synth(t + 0.36, { type: 'square', freq: note(A3, 1), dur: 0.22, vol: 0.07, cutoff: 1800, send: 0.25 })
   }
 
-  function stop() {
-    token++
-    if (ready()) stopScan(0.05)
+  // ---- Countdown before the video (TV) ----
+  // Built to rise, and nothing like the scanner's data bleeps: second 0 is when
+  // the first number shows, zero is when the video starts.
+  function countdown(seconds) {
+    whenReady((late) => playCountdown(seconds, late / 1000), 1500)
   }
 
-  return { unlock, start, success, cancel, stop }
+  function playCountdown(secs, late) {
+    stopCountdown(0.03)
+    const now = ctx.currentTime
+    const t = now + 0.02 - late // second 0 (later if the audio woke up late)
+    const end = t + secs // zero: the video starts
+    if (end - now < 0.3) return
+    const dry = ctx.createGain()
+    const wet = ctx.createGain()
+    dry.connect(out)
+    wet.connect(fx)
+    const nodes = []
+    const v = { dest: dry, wet, nodes }
+    const from = Math.max(t, now + 0.01)
+    // Everything climbs together by one octave from second 0 to zero, so the
+    // drone and the pings always agree and land on A at the liftoff.
+    const pitch = (at) => 2 ** ((at - t) / secs)
+
+    // 1. The ring glides to the middle: a soft whoosh.
+    if (t >= now) noise(t, { dur: 0.9, vol: 0.05, from: 500, to: 3500, q: 1.5, peak: 0.45, dest: dry, nodes })
+
+    // 2. Drone: deep detuned saws an octave apart with a fifth, rising an octave
+    //    while the filter opens and it swells. A "pump" ducks it on every pulse.
+    const pump = ctx.createGain()
+    const lp = ctx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.Q.value = 6
+    lp.frequency.setValueAtTime(140, from)
+    lp.frequency.exponentialRampToValueAtTime(2600, end)
+    const swell = ctx.createGain()
+    swell.gain.setValueAtTime(0.0001, from)
+    swell.gain.exponentialRampToValueAtTime(0.02, from + Math.min(0.6, (end - from) / 3))
+    swell.gain.exponentialRampToValueAtTime(0.075, end - 0.08)
+    swell.gain.linearRampToValueAtTime(0.0001, end)
+    lp.connect(swell).connect(pump).connect(dry)
+    pump.connect(level(0.25)).connect(wet)
+    for (const [semis, cents] of [[0, -9], [0, 9], [7, 0], [12, -5]]) {
+      const osc = ctx.createOscillator()
+      osc.type = 'sawtooth'
+      osc.detune.value = cents
+      osc.frequency.setValueAtTime(note(A1, semis) * pitch(from), from)
+      osc.frequency.exponentialRampToValueAtTime(note(A1, semis) * 2, end)
+      osc.connect(lp)
+      osc.start(from)
+      osc.stop(end + 0.05)
+      nodes.push(osc)
+    }
+
+    // 3. Pulses: on every second a deep thump and a bright launch-control ping;
+    //    in between, snare-like ticks that come faster towards zero
+    //    (1 → 2 → 4 → 8 a second), like a drum roll building up.
+    for (let k = 0; k < secs; k++) {
+      const left = secs - k // the number on screen
+      const per = left > 6 ? 1 : left > 3 ? 2 : left > 1 ? 4 : 8
+      for (let i = 0; i < per; i++) {
+        const at = t + k + i / per
+        if (at < now) continue
+        const p = (at - t) / secs // 0 → 1
+        pump.gain.setValueAtTime(0.35, at)
+        pump.gain.linearRampToValueAtTime(1, at + Math.min(0.3, 0.8 / per))
+        if (i === 0) {
+          thump(at, lerp(0.16, 0.3, p), v)
+          ping(at, A4 * pitch(at), lerp(0.07, 0.12, p), v)
+        } else {
+          tick(at, lerp(0.035, 0.1, p), v)
+        }
+      }
+    }
+
+    // 4. A rushing riser over the last seconds, cut just before zero.
+    const rise = Math.min(4, secs)
+    noise(end - rise, { dur: rise, vol: 0.09, from: 300, to: 9000, q: 1, peak: 0.97, dest: dry, nodes })
+
+    // 5. Zero: liftoff, as the video starts.
+    liftoff(end, v)
+
+    count = { dry, wet, nodes }
+  }
+
+  // A deep thump, with a click on top so small TV speakers still hear it.
+  function thump(t, vol, v) {
+    synth(t, { ...v, type: 'sine', freq: 150, to: 42, glide: 0.18, dur: 0.42, vol, attack: 0.003 })
+    synth(t, { ...v, type: 'triangle', freq: 900, to: 200, glide: 0.03, dur: 0.05, vol: vol * 0.3, attack: 0.001 })
+  }
+
+  // A clean, slightly metallic ping that rings into the echo.
+  function ping(t, f, vol, v) {
+    synth(t, { ...v, type: 'sine', freq: f, dur: 0.9, vol, attack: 0.004, send: 0.5 })
+    synth(t, { ...v, type: 'sine', freq: f * 2.76, dur: 0.25, vol: vol * 0.35, attack: 0.002, send: 0.3 })
+    synth(t, { ...v, type: 'triangle', freq: f * 2, dur: 0.4, vol: vol * 0.25, send: 0.3 })
+  }
+
+  // A short snare-like tick: a burst of noise with a little body.
+  function tick(t, vol, v) {
+    noise(t, { dur: 0.09, vol, from: 2600, to: 1800, q: 0.8, peak: 0.04, dest: v.dest, nodes: v.nodes })
+    synth(t, { ...v, type: 'triangle', freq: 240, to: 170, glide: 0.05, dur: 0.07, vol: vol * 0.5, attack: 0.002 })
+  }
+
+  // Liftoff: a deep boom, a dark blast of air and a bright, wide A major chord.
+  function liftoff(t, v) {
+    synth(t, { ...v, type: 'sine', freq: 110, to: 32, glide: 0.6, dur: 1.4, vol: 0.4, attack: 0.004 })
+    synth(t, { ...v, type: 'triangle', freq: 220, to: 55, glide: 0.25, dur: 0.5, vol: 0.15 })
+    noise(t, { dur: 1.6, vol: 0.14, from: 3000, to: 200, q: 0.5, peak: 0.02, dest: v.dest, nodes: v.nodes })
+    for (const semis of [0, 7, 12, 16, 19, 24]) {
+      synth(t, { ...v, freq: note(A3, semis), detune: [-12, 12], dur: 2.6, vol: 0.035, attack: 0.01,
+        cutoff: 5000, cutoffTo: 900, cutoffTime: 1.2, q: 1.5, send: 0.5 })
+    }
+  }
+
+  function stop() {
+    token++
+    if (ready()) {
+      stopScan(0.05)
+      stopCountdown()
+    }
+  }
+
+  return { unlock, start, success, cancel, countdown, stop }
 }
 
 // The scanner's sound player (one shared audio context).

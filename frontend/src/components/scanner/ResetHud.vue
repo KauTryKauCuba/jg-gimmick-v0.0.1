@@ -6,10 +6,13 @@ import { computed } from 'vue'
 const props = defineProps({
   left: { type: Number, required: true }, // seconds until reset unlocks
   total: { type: Number, required: true },
+  // Each digit slides down when it changes (TV countdown before the video).
+  slide: { type: Boolean, default: false },
 })
 
 const ready = computed(() => props.left <= 0)
 const fraction = computed(() => (ready.value ? 1 : props.left / props.total))
+const digits = computed(() => String(Math.max(props.left, 0)).padStart(2, '0').split(''))
 </script>
 
 <template>
@@ -69,7 +72,13 @@ const fraction = computed(() => (ready.value ? 1 : props.left / props.total))
       <div class="ripple late"></div>
 
       <div class="count">
-        <div class="num">{{ String(Math.max(left, 0)).padStart(2, '0') }}</div>
+        <div class="num" :class="{ slide }">
+          <span v-for="(d, i) in digits" :key="digits.length - i" class="digit">
+            <Transition name="digit" :css="slide">
+              <span :key="d">{{ d }}</span>
+            </Transition>
+          </span>
+        </div>
         <div class="label">Seconds</div>
       </div>
 
@@ -188,6 +197,21 @@ circle { fill: none; }
   color: #eafdfd;
   text-shadow: 0 0 30px rgba(7, 188, 202, 0.8);
 }
+/* Slide down: the old digit drops out below as the new one drops in from above,
+   inside a soft-edged window (padding leaves room for the glow) so the digits
+   never cross the label. */
+.num.slide {
+  padding: 24px 40px;
+  margin: -24px -40px;
+  -webkit-mask-image: linear-gradient(transparent, #000 44px, #000 calc(100% - 44px), transparent);
+  mask-image: linear-gradient(transparent, #000 44px, #000 calc(100% - 44px), transparent);
+}
+.digit { position: relative; display: inline-block; }
+.digit > span { display: inline-block; }
+.digit-enter-active, .digit-leave-active { transition: transform 0.5s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.4s ease; }
+.digit-leave-active { position: absolute; left: 0; top: 0; }
+.digit-enter-from { transform: translateY(-65%); opacity: 0; }
+.digit-leave-to { transform: translateY(65%); opacity: 0; }
 .label {
   padding: 8px 12px 8px 20px;
   border-radius: 6px;

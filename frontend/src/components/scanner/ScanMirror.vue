@@ -3,7 +3,9 @@
 // only sends "start" and "cancel"; the animation runs here, so it stays smooth.
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useScanProgress } from '../../lib/scanProgress'
+import { scanSound } from '../../lib/scanSound'
 import ScanHud from './ScanHud.vue'
+import ResetHud from './ResetHud.vue'
 import CircuitBackdrop from './CircuitBackdrop.vue'
 import jobgigaLogo from '../../assets/jobgiga-logo-light.svg'
 import hrgigaLogo from '../../assets/hrgiga-logo-light.png'
@@ -25,7 +27,7 @@ const LEFT_ONLY = [-1]
 const NO_CORNERS = []
 
 const visible = ref(false)
-const phase = ref('idle') // idle | scanning | success | hint
+const phase = ref('idle') // idle | scanning | success | hint | countdown
 const stageEl = ref(null)
 const scan = useScanProgress(stageEl)
 const { percent, litTips } = scan
@@ -33,6 +35,12 @@ const { percent, litTips } = scan
 let showTimer = 0
 let hideTimer = 0
 let successAt = 0
+
+// Countdown before the video (seconds set in Admin).
+const countLeft = ref(0)
+const countTotal = ref(0)
+let countTimer = 0
+let countDone = null
 
 const scale = ref(1)
 const fit = () => (scale.value = Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H))
@@ -51,7 +59,9 @@ onBeforeUnmount(() => {
   clearInterval(clockTimer)
   clearTimeout(showTimer)
   clearTimeout(hideTimer)
+  clearInterval(countTimer)
   scan.stop()
+  scanSound.stop()
 })
 
 const TEXT = {
@@ -59,6 +69,7 @@ const TEXT = {
   success: { title: 'Go for launch', label: 'Launch authorized', message: 'Launching JobGiga & HRGiga' },
   hint: { title: 'Try again', label: 'Signal lost', message: 'Keep your hand on the scanner' },
   idle: { title: 'Authorizing', label: 'Awaiting authorization', message: '' },
+  countdown: { title: 'Go for launch', label: 'Launch authorized', message: 'Launching JobGiga & HRGiga' },
 }
 const text = computed(() => TEXT[phase.value])
 const percentText = computed(() => String(percent.value).padStart(3, '0'))
@@ -73,6 +84,7 @@ function start(holdMs) {
   clearTimers()
   phase.value = 'scanning'
   scan.run(holdMs, succeed)
+  scanSound.start(holdMs) // same sound as the Sunmi, in step with it
   if (!visible.value) showTimer = setTimeout(() => (visible.value = true), SHOW_AFTER_MS)
 }
 
@@ -81,15 +93,20 @@ function start(holdMs) {
 function cancel() {
   if (phase.value !== 'scanning' && phase.value !== 'success') return
   clearTimers()
-  if (!visible.value) return clear() // a quick tap: nothing was shown
+  if (!visible.value) {
+    scanSound.stop() // a quick tap: nothing was shown, no sound either
+    return clear()
+  }
   phase.value = 'hint'
   scan.retract()
+  scanSound.cancel()
   hideTimer = setTimeout(hide, HINT_MS)
 }
 
 function succeed() {
   clearTimers()
   phase.value = 'success'
+  scanSound.success()
   successAt = performance.now()
   hideTimer = setTimeout(hide, NO_VIDEO_MS)
 }
@@ -111,8 +128,38 @@ function complete() {
   return new Promise((resolve) => setTimeout(resolve, wait))
 }
 
+// The scan is done and the video is ready: the ring glides to the middle of
+// the screen and counts down. Resolves when it reaches zero (or right away
+// for 0 seconds, or early if the screens are reset or the video is stopped).
+function countdown(seconds) {
+  clearTimers()
+  endCountdown()
+  if (!(seconds > 0)) return Promise.resolve()
+  visible.value = true
+  phase.value = 'countdown'
+  countTotal.value = seconds
+  countLeft.value = seconds
+  scanSound.countdown(seconds) // a build-up into the video, with a "liftoff" at zero
+  return new Promise((resolve) => {
+    countDone = resolve
+    countTimer = setInterval(() => {
+      countLeft.value--
+      if (countLeft.value <= 0) endCountdown()
+    }, 1000)
+  })
+}
+
+function endCountdown() {
+  clearInterval(countTimer)
+  const done = countDone
+  countDone = null
+  if (done && countLeft.value > 0) scanSound.stop() // cut short (reset, video stopped): silence the build-up
+  done?.()
+}
+
 function hide() {
   clearTimers()
+  endCountdown()
   visible.value = false
 }
 
@@ -130,11 +177,13 @@ function reset() {
 // Admin reset: drop everything now.
 function abort() {
   clearTimers()
+  endCountdown()
   visible.value = false
+  scanSound.stop()
   clear()
 }
 
-defineExpose({ start, cancel, complete, hide, abort, visible })
+defineExpose({ start, cancel, complete, countdown, hide, abort, visible })
 </script>
 
 <template>
@@ -142,6 +191,8 @@ defineExpose({ start, cancel, complete, hide, abort, visible })
     <div v-show="visible" class="mirror" :class="phase">
       <div ref="stageEl" class="stage" :style="{ transform: `translate(-50%, -50%) scale(${scale})` }">
         <CircuitBackdrop
+          class="circuits"
+          :class="{ out: phase === 'countdown' }"
           :active="phase === 'scanning'"
           :width="STAGE_W" :height="STAGE_H" :centre="RING"
           :sides="LEFT_ONLY" :run-step="60" :corners="NO_CORNERS" :particles="34"
@@ -152,9 +203,20 @@ defineExpose({ start, cancel, complete, hide, abort, visible })
           <slot name="controls" />
         </header>
 
-        <ScanHud class="hud" :phase="phase" :lit-tips="litTips" />
+        <ScanHud
+          class="scan-ring"
+          :class="{ centred: phase === 'countdown' }"
+          :phase="phase === 'countdown' ? 'success' : phase"
+          :lit-tips="litTips"
+        />
+        <!-- Countdown before the video: same ring, in the middle of the screen. -->
+        <Transition name="countdown">
+          <div v-if="phase === 'countdown'" class="count-ring">
+            <ResetHud slide :left="countLeft" :total="countTotal" />
+          </div>
+        </Transition>
 
-        <div class="info">
+        <div class="info" :class="{ gone: phase === 'countdown' }">
           <div class="logos">
             <img class="logo-jg" :src="jobgigaLogo" alt="JobGiga" />
             <img class="logo-hrg" :src="hrgigaLogo" alt="HRGiga" />
@@ -251,7 +313,19 @@ header {
   animation: pulse 1.6s ease-in-out infinite;
 }
 
-.hud { position: absolute; left: 110px; top: 100px; }
+.scan-ring { position: absolute; left: 110px; top: 100px; }
+
+/* Countdown: the scan ring glides to the middle (410px right) and hands over
+   to the countdown ring there; the text panel and circuit lines fade out. */
+.scan-ring { transition: transform 0.8s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.5s ease 0.35s; }
+.scan-ring.centred { transform: translateX(410px); opacity: 0; }
+.count-ring { position: absolute; left: 520px; top: 100px; } /* not .countdown: that's also the phase class on the root */
+.countdown-enter-active { transition: opacity 0.5s ease 0.45s; }
+.countdown-enter-from { opacity: 0; }
+.info { transition: opacity 0.4s ease; }
+.info.gone { opacity: 0; }
+.circuits :deep(.layer), .circuits :deep(.pulses) { transition: opacity 0.6s ease; }
+.circuits.out :deep(.layer), .circuits.out :deep(.pulses) { opacity: 0; }
 
 .info {
   position: absolute;

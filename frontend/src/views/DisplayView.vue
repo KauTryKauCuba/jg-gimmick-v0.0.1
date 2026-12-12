@@ -4,6 +4,7 @@ import { useRealtime } from '../lib/realtime'
 import { useFullscreen } from '../lib/fullscreen'
 import FullscreenButton from '../components/FullscreenButton.vue'
 import ScanMirror from '../components/scanner/ScanMirror.vue'
+import { scanSound } from '../lib/scanSound'
 
 const fullscreen = useFullscreen()
 
@@ -73,14 +74,17 @@ function preload() {
 watch(activeItem, preload)
 onMounted(preload)
 
-// A scan finished: let the mirror show "scan complete" for a moment, then
-// crossfade into the video.
+// A scan finished: let the mirror show "scan complete" for a moment, count
+// down (seconds set in Admin), then crossfade into the video.
 let pendingScan = null
 watch(playing, async (p) => {
   if (p?.item && p.scanId !== currentScan && p.scanId !== pendingScan) {
     pendingScan = p.scanId
+    const stopped = () => pendingScan !== p.scanId || playing.value?.scanId !== p.scanId
     await mirror.value?.complete()
-    if (pendingScan !== p.scanId || playing.value?.scanId !== p.scanId) return // stopped meanwhile
+    if (stopped()) return
+    await mirror.value?.countdown(settings.value.countdownSeconds ?? 10)
+    if (stopped()) return // reset or stopped during the countdown
     pendingScan = null
     start(p)
     mirror.value?.hide()
@@ -152,6 +156,7 @@ function onError() {
 
 function begin() {
   started.value = true
+  scanSound.unlock() // the click also turns on the scan sounds
 }
 
 function unmute() {

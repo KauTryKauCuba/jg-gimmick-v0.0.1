@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS items (
 );
 -- At most one active item.
 CREATE UNIQUE INDEX IF NOT EXISTS items_one_active ON items (is_active) WHERE is_active;
+-- Optional photo and name of the person launching the product (shown on the
+-- Sunmi card). Empty = not set.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS launcher_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE items ADD COLUMN IF NOT EXISTS launcher_file TEXT NOT NULL DEFAULT '';
+-- Text on the Sunmi card, above the launcher's photo.
+ALTER TABLE items ADD COLUMN IF NOT EXISTS card_text TEXT NOT NULL DEFAULT 'Thank you';
 
 -- Simple key/value settings (e.g. the display's standby image).
 CREATE TABLE IF NOT EXISTS settings (
@@ -41,6 +47,8 @@ CREATE TABLE IF NOT EXISTS settings (
 
 const maxUploadBytes = 1 << 30 // 1 GB per request
 
+const defaultCardText = "Thank you"
+
 var (
 	imageExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
 	videoExts = map[string]bool{".mp4": true, ".webm": true, ".m4v": true, ".mov": true}
@@ -49,24 +57,36 @@ var (
 type Item struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
-	ImageURL  string    `json:"imageUrl"`
+	ImageURL  string    `json:"imageUrl"` // optional (older items); the Sunmi card is built from the fields below
 	VideoURL  string    `json:"videoUrl"`
 	Active    bool      `json:"active"`
 	CreatedAt time.Time `json:"createdAt"`
 
-	imageFile string
-	videoFile string
+	// The Sunmi card: logos, CardText, the launcher's photo and "Launched by <name>".
+	CardText     string `json:"cardText"`
+	LauncherName string `json:"launcherName"`
+	LauncherURL  string `json:"launcherUrl"` // "" when there is no photo
+
+	imageFile    string
+	videoFile    string
+	launcherFile string
 }
 
-const itemCols = `id, name, image_file, video_file, is_active, created_at`
+const itemCols = `id, name, image_file, video_file, card_text, launcher_name, launcher_file, is_active, created_at`
 
 func scanItem(row pgx.Row) (*Item, error) {
 	var it Item
-	if err := row.Scan(&it.ID, &it.Name, &it.imageFile, &it.videoFile, &it.Active, &it.CreatedAt); err != nil {
+	if err := row.Scan(&it.ID, &it.Name, &it.imageFile, &it.videoFile, &it.CardText, &it.LauncherName,
+		&it.launcherFile, &it.Active, &it.CreatedAt); err != nil {
 		return nil, err
 	}
-	it.ImageURL = "/api/media/" + it.imageFile
+	if it.imageFile != "" {
+		it.ImageURL = "/api/media/" + it.imageFile
+	}
 	it.VideoURL = "/api/media/" + it.videoFile
+	if it.launcherFile != "" {
+		it.LauncherURL = "/api/media/" + it.launcherFile
+	}
 	return &it, nil
 }
 
@@ -125,9 +145,17 @@ func (s *server) handleListItems(w http.ResponseWriter, r *http.Request) {
 // itemForm is a parsed item upload. Any field may be empty (not sent).
 type itemForm struct {
 	name, imageFile, videoFile string
+
+	cardText        string
+	cardTextSet     bool // "cardText" was sent (empty hides the text)
+	launcherName    string
+	launcherNameSet bool   // "launcherName" was sent (empty clears it)
+	launcherFile    string // new launcher photo
+	removeLauncher  bool   // "removeLauncher" was sent: drop the photo
 }
 
-// readItemForm streams a multipart upload (name, image, video) straight to disk.
+// readItemForm streams a multipart upload (name, image, video, cardText,
+// launcherName, launcher photo, removeLauncher) straight to disk.
 // On error it removes whatever it already saved.
 func (s *server) readItemForm(w http.ResponseWriter, r *http.Request) (itemForm, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
@@ -149,10 +177,21 @@ func (s *server) readItemForm(w http.ResponseWriter, r *http.Request) (itemForm,
 		case "name":
 			b, _ := io.ReadAll(io.LimitReader(part, 200))
 			f.name = strings.TrimSpace(string(b))
-		case "image", "video":
+		case "cardText":
+			b, _ := io.ReadAll(io.LimitReader(part, 200))
+			f.cardText, f.cardTextSet = strings.TrimSpace(string(b)), true
+		case "launcherName":
+			b, _ := io.ReadAll(io.LimitReader(part, 200))
+			f.launcherName, f.launcherNameSet = strings.TrimSpace(string(b)), true
+		case "removeLauncher":
+			f.removeLauncher = true
+		case "image", "video", "launcher":
 			allowed, dst := imageExts, &f.imageFile
-			if field == "video" {
+			switch field {
+			case "video":
 				allowed, dst = videoExts, &f.videoFile
+			case "launcher":
+				dst = &f.launcherFile
 			}
 			saved, err := s.saveUpload(part, allowed)
 			if err != nil {
@@ -167,7 +206,7 @@ func (s *server) readItemForm(w http.ResponseWriter, r *http.Request) (itemForm,
 }
 
 // discard deletes the files a failed request already saved.
-func (s *server) discard(f itemForm) { s.removeFiles(f.imageFile, f.videoFile) }
+func (s *server) discard(f itemForm) { s.removeFiles(f.imageFile, f.videoFile, f.launcherFile) }
 
 func (s *server) removeFiles(names ...string) {
 	for _, n := range names {
@@ -193,17 +232,21 @@ func (s *server) handleCreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if f.name == "" || f.imageFile == "" || f.videoFile == "" {
+	if f.name == "" || f.videoFile == "" {
 		s.discard(f)
-		writeError(w, http.StatusBadRequest, "name, image and video are all required")
+		writeError(w, http.StatusBadRequest, "name and video are required")
 		return
+	}
+	cardText := defaultCardText
+	if f.cardTextSet {
+		cardText = f.cardText
 	}
 
 	// The first item becomes active automatically.
 	it, err := scanItem(s.db.QueryRow(r.Context(), `
-		INSERT INTO items (name, image_file, video_file, is_active)
-		VALUES ($1, $2, $3, NOT EXISTS (SELECT 1 FROM items WHERE is_active))
-		RETURNING `+itemCols, f.name, f.imageFile, f.videoFile))
+		INSERT INTO items (name, image_file, video_file, card_text, launcher_name, launcher_file, is_active)
+		VALUES ($1, $2, $3, $4, $5, $6, NOT EXISTS (SELECT 1 FROM items WHERE is_active))
+		RETURNING `+itemCols, f.name, f.imageFile, f.videoFile, cardText, f.launcherName, f.launcherFile))
 	if err != nil {
 		s.discard(f)
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -215,7 +258,8 @@ func (s *server) handleCreateItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, it)
 }
 
-// handleUpdateItem changes an item's name, image and/or video. Fields not sent stay as they are.
+// handleUpdateItem changes an item's name, image, video, card text and/or
+// launcher (name, photo). Fields not sent stay as they are.
 func (s *server) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -257,9 +301,14 @@ func (s *server) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 		UPDATE items SET
 			name       = COALESCE(NULLIF($2, ''), name),
 			image_file = COALESCE(NULLIF($3, ''), image_file),
-			video_file = COALESCE(NULLIF($4, ''), video_file)
+			video_file = COALESCE(NULLIF($4, ''), video_file),
+			launcher_name = CASE WHEN $5 THEN $6 ELSE launcher_name END,
+			launcher_file = CASE WHEN $7 THEN $8 ELSE launcher_file END,
+			card_text = CASE WHEN $9 THEN $10 ELSE card_text END
 		WHERE id = $1
-		RETURNING `+itemCols, id, f.name, f.imageFile, f.videoFile))
+		RETURNING `+itemCols, id, f.name, f.imageFile, f.videoFile,
+		f.launcherNameSet, f.launcherName, f.launcherFile != "" || f.removeLauncher, f.launcherFile,
+		f.cardTextSet, f.cardText))
 	if err != nil {
 		fail(http.StatusInternalServerError, err.Error())
 		return
@@ -278,6 +327,15 @@ func (s *server) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	if f.videoFile != "" {
 		changed, replaced = append(changed, "video"), append(replaced, old.videoFile)
+	}
+	if f.cardTextSet && f.cardText != old.CardText {
+		changed = append(changed, "card text")
+	}
+	if f.launcherNameSet && f.launcherName != old.LauncherName {
+		changed = append(changed, "launcher name")
+	}
+	if f.launcherFile != "" || (f.removeLauncher && old.launcherFile != "") {
+		changed, replaced = append(changed, "launcher photo"), append(replaced, old.launcherFile)
 	}
 	s.removeItemMedia(id, replaced...)
 
@@ -370,7 +428,7 @@ func (s *server) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.removeItemMedia(it.ID, it.imageFile, it.videoFile)
+	s.removeItemMedia(it.ID, it.imageFile, it.videoFile, it.launcherFile)
 
 	// If the active item was deleted, make the newest remaining item active.
 	if it.Active {
