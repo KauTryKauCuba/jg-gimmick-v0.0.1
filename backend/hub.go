@@ -28,6 +28,9 @@ const (
 	noDisplayHold      = 8 * time.Second  // how long the scanner shows the item if no display is online
 	defaultScanHold    = 2500             // ms a hand must stay down (sent by the scanner)
 	maxPlayingDuration = 10 * time.Minute // safety reset if a display never reports "ended"
+	// Once one display has played the video to the end, how long the others
+	// (started late, or buffering) still get to finish before it counts as done.
+	finishGrace = 60 * time.Second
 )
 
 type Client struct {
@@ -48,6 +51,12 @@ type Playing struct {
 	Item      *Item     `json:"item"`
 	Source    string    `json:"source"`
 	StartedAt time.Time `json:"startedAt"`
+
+	// Displays still playing this video. It only counts as over once all of
+	// them are done, so a screen that finishes first never cuts it short on another.
+	playingOn map[*Client]struct{}
+	completed bool // at least one display played it to the end
+	grace     bool // the finishGrace timer is running
 }
 
 type Hub struct {
@@ -171,11 +180,7 @@ func (c *Client) readLoop(ctx context.Context) {
 			}
 		case "ended":
 			if c.Role == RoleDisplay {
-				reason := "Video could not play"
-				if msg.Completed {
-					reason = reasonFinished
-				}
-				c.hub.clearIf(msg.ScanID, reason)
+				c.hub.displayDone(c, msg.ScanID, msg.Completed, false)
 			}
 		case "stop":
 			if c.Role == RoleAdmin {
@@ -202,6 +207,11 @@ func (c *Client) push(msg []byte) {
 func (h *Hub) add(c *Client) {
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
+	// A display that opens mid-video plays it too (e.g. the TV page reloaded),
+	// so wait for it as well, unless another screen already finished it.
+	if c.Role == RoleDisplay && h.playing != nil && !h.playing.completed {
+		h.playing.playingOn[c] = struct{}{}
+	}
 	state := h.stateMsgLocked()
 	h.mu.Unlock()
 
@@ -219,6 +229,9 @@ func (h *Hub) remove(c *Client) {
 	delete(h.clients, c)
 	h.mu.Unlock()
 	h.logf("warn", "%s disconnected (%s)", roleLabel(c.Role), c.IP)
+	if c.Role == RoleDisplay {
+		h.displayDone(c, "", false, true)
+	}
 	h.broadcastPresence()
 }
 
@@ -277,15 +290,6 @@ func (h *Hub) stateMsgLocked() []byte {
 	return mustJSON(map[string]any{"type": "state", "playing": h.playing})
 }
 
-func (h *Hub) displayOnlineLocked() bool {
-	for c := range h.clients {
-		if c.Role == RoleDisplay {
-			return true
-		}
-	}
-	return false
-}
-
 // scanning relays a hand going down ("start") or lifting early ("cancel") to the
 // displays, which mirror the scan live. Ignored while a video is playing.
 func (h *Hub) scanning(state string, hold int64) {
@@ -317,10 +321,15 @@ func (h *Hub) scan(from *Client) {
 	}
 
 	h.mu.Lock()
-	p := &Playing{ScanID: randomID(), Item: item, Source: from.Role, StartedAt: time.Now()}
+	p := &Playing{ScanID: randomID(), Item: item, Source: from.Role, StartedAt: time.Now(), playingOn: map[*Client]struct{}{}}
+	for c := range h.clients {
+		if c.Role == RoleDisplay {
+			p.playingOn[c] = struct{}{}
+		}
+	}
 	h.playing = p
 	hold := maxPlayingDuration
-	displayOnline := h.displayOnlineLocked()
+	displayOnline := len(p.playingOn) > 0
 	if !displayOnline {
 		hold = noDisplayHold
 	}
@@ -347,6 +356,51 @@ func (h *Hub) reset(by string) {
 
 const reasonFinished = "Video finished"
 
+// displayDone records that a display is no longer playing the current video:
+// it played it to the end (completed), couldn't play it, or went away (gone).
+// The video is over once no display is still playing it; until then the
+// others keep playing (for at most finishGrace once one has finished).
+func (h *Hub) displayDone(c *Client, scanID string, completed, gone bool) {
+	h.mu.Lock()
+	p := h.playing
+	if p == nil || (scanID != "" && p.ScanID != scanID) {
+		h.mu.Unlock()
+		return
+	}
+	if _, ok := p.playingOn[c]; !ok {
+		h.mu.Unlock()
+		return
+	}
+	delete(p.playingOn, c)
+	p.completed = p.completed || completed
+	left := len(p.playingOn)
+
+	if left == 0 && (p.completed || !gone) {
+		reason := "Video could not play"
+		if p.completed {
+			reason = reasonFinished
+		}
+		name := h.stopLocked(reason)
+		h.mu.Unlock()
+		h.logf("info", "%s: \"%s\"", reason, name)
+		return
+	}
+	// The last display went away without finishing: keep waiting, it may come
+	// back (page reload) and play it again; the safety timer still applies.
+	startGrace := left > 0 && p.completed && !p.grace
+	if startGrace {
+		p.grace = true
+		if h.timer != nil {
+			h.timer.Stop()
+		}
+		h.timer = time.AfterFunc(finishGrace, func() { h.clearIf(p.ScanID, reasonFinished) })
+	}
+	h.mu.Unlock()
+	if startGrace {
+		h.logf("info", "Video finished on one screen, waiting for %d more to finish", left)
+	}
+}
+
 // clearIf stops playback. An empty scanID clears whatever is playing.
 func (h *Hub) clearIf(scanID, reason string) {
 	h.mu.Lock()
@@ -354,6 +408,13 @@ func (h *Hub) clearIf(scanID, reason string) {
 		h.mu.Unlock()
 		return
 	}
+	name := h.stopLocked(reason)
+	h.mu.Unlock()
+	h.logf("info", "%s: \"%s\"", reason, name)
+}
+
+// stopLocked ends playback on every screen and returns the item's name.
+func (h *Hub) stopLocked(reason string) string {
 	name := h.playing.Item.Name
 	h.playing = nil
 	if h.timer != nil {
@@ -363,8 +424,7 @@ func (h *Hub) clearIf(scanID, reason string) {
 	// "finished" tells the scanner the video played to the end, so the TV is
 	// now showing the after-video image.
 	h.broadcastLocked(mustJSON(map[string]any{"type": "state", "playing": nil, "finished": reason == reasonFinished}))
-	h.mu.Unlock()
-	h.logf("info", "%s: \"%s\"", reason, name)
+	return name
 }
 
 // isPlaying reports whether the given item is on the display right now.
